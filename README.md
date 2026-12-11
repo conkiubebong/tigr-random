@@ -33,7 +33,7 @@ g: Rng = go_pcg(1, 2)                      # Go rand.NewPCG(1, 2)
 print(u64_text(g.next_u64()), go_intn(g, 10))   # 14192431797130687760 6
 ```
 
-Secure bytes (Windows; on Linux import `rand_os_linux` and build with `--target linux-x64`):
+Secure bytes (needs a native build: `daomai build app.tg -o app.exe`; `daomai run` cannot call C. On Linux import `rand_os_linux` and build with `--target linux-x64`):
 
 ```tigr
 from rand_os_windows import os_random_bytes, os_below
