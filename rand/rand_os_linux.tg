@@ -1,0 +1,129 @@
+﻿"""Operating system random bytes on Linux: getrandom(2) through libc.
+
+Import this file on Linux and `rand_os_windows` on Windows, never both (a Windows executable that
+declares a `libc.so.6` function does not load; a Linux build that declares a `kernel32.dll` or
+`bcrypt.dll` function traps at start). Build with `daomai build --target linux-x64`.
+
+Buffers come from libc `calloc` because Tigr 0.2.4 has no `mem.alloc` on Linux. `getrandom` blocks
+only until the kernel entropy pool is initialised, and returns at most 256 bytes at a time without
+interruption, so larger requests loop.
+"""
+
+import mem
+from rand._u64 import *
+from rand._rng import *
+from rand._dist import *
+
+
+@extern("C", dll="libc.so.6")
+def getrandom(buf: int, count: int, flags: u32) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def calloc(count: int, size: int) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def free(p: int) -> None:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def __errno_location() -> int:
+    pass
+
+
+def os_random_bytes(count: int) -> list[int]:
+    """`count` random bytes from the operating system. Raises OSError when getrandom fails."""
+    out: list[int] = []
+    if count <= 0:
+        return out
+    block: int = calloc(count, 1)
+    if block == 0:
+        raise OSError("calloc failed")
+    got: int = 0
+    tries: int = 0
+    while got < count:
+        n: int = getrandom(block + got, count - got, u32(0))
+        if n < 0:
+            err: int = mem.read_i32(__errno_location())
+            tries += 1
+            if err == 4 and tries < 100:
+                continue
+            free(block)
+            raise OSError("getrandom failed (os error " + str(err) + ")")
+        got += n
+    for i in range(count):
+        out.append(mem.read_u8(block + i))
+    free(block)
+    return out
+
+
+def os_u32() -> int:
+    """A random 32-bit value, 0 .. 4294967295."""
+    b: list[int] = os_random_bytes(4)
+    return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+
+
+def os_u64() -> int:
+    """A random 64-bit value as a signed int with the same bits (`u64_text` prints it unsigned)."""
+    b: list[int] = os_random_bytes(8)
+    lo: int = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+    hi: int = b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)
+    return pack64(hi, lo)
+
+
+def os_below(n: int) -> int:
+    """A uniform value in 0 .. n-1 for 0 < n < 2**63 without modulo bias (widening multiply, rejection)."""
+    if n <= 0:
+        raise ValueError("os_below: n must be positive")
+    nm1: int = n - 1
+    if (n & nm1) == 0:
+        return os_u64() & nm1
+    w: list[int] = [0, 0, 0, 0]
+    nh: int = (n >> 32) & 4294967295
+    nl: int = n & 4294967295
+    x: int = os_u64()
+    wmul64((x >> 32) & 4294967295, x & 4294967295, nh, nl, w)
+    lo: int = pack64(w[2], w[3])
+    if u64_lt(lo, n):
+        thresh: int = u64_mod(u64_neg(n), n)
+        while u64_lt(lo, thresh):
+            x = os_u64()
+            wmul64((x >> 32) & 4294967295, x & 4294967295, nh, nl, w)
+            lo = pack64(w[2], w[3])
+    return pack64(w[0], w[1])
+
+
+def os_range(low: int, high: int) -> int:
+    """A uniform int in the inclusive range [low, high], without bias. Raises ValueError when low > high."""
+    if low > high:
+        raise ValueError("os_range: empty range")
+    span: int = u64_add(u64_sub(high, low), 1)
+    if span == 0:
+        return os_u64()
+    if span > 0:
+        return u64_add(low, os_below(span))
+    while True:
+        v: int = os_u64()
+        if not u64_lt(span, v) and v != span:
+            return u64_add(low, v)
+    return 0
+
+
+def os_shuffle_ints(a: list[int]) -> None:
+    """Fisher-Yates shuffle of a list of ints with OS randomness (in place)."""
+    i: int = len(a) - 1
+    while i > 0:
+        j: int = os_below(i + 1)
+        t: int = a[i]
+        a[i] = a[j]
+        a[j] = t
+        i -= 1
+
+
+def os_rng() -> Rng:
+    """A ChaCha12 `Rng` seeded from 32 operating system bytes."""
+    return chacha12_from_seed(os_random_bytes(32))
