@@ -1,0 +1,560 @@
+﻿"""Golden-vector tests: every value of tests/golden_rust.txt and tests/golden_go.txt.
+
+The fixtures come from the real Rust crates (rand 0.10.5, rand_pcg 0.10.3, rand_xoshiro 0.8.2,
+rand_chacha 0.10.0, rand_core 0.10.1) and from Go 1.27.4 math/rand/v2; see tests/golden_src.
+Run from the repository root: daomai run --strict --path . tests/test_golden.tg
+"""
+
+import fs
+import sys
+from rand import *
+
+class Stats:
+    """Counters. A class instance, because the Linux build of Tigr 0.2.4 cannot assign module globals."""
+
+    failures: int
+    checks: int
+    skipped: int
+    names: dict[str, int]
+
+    def __init__(self) -> None:
+        self.failures = 0
+        self.checks = 0
+        self.skipped = 0
+        self.names = {}
+
+
+st: Stats = Stats()
+
+
+def fail(name: str, index: int, want: str, got: str) -> None:
+    st.failures += 1
+    if name not in st.names:
+        st.names[name] = 0
+        print("FAIL", name, "#" + str(index), "want", want, "got", got)
+    st.names[name] += 1
+
+
+def parse_num(text: str) -> int:
+    """A golden integer (signed or unsigned 64-bit) as a 64-bit pattern."""
+    if text.startswith("-"):
+        return u64_neg(u64_parse(text[1:]))
+    return u64_parse(text)
+
+
+def mant64(bits: int) -> int:
+    """The integer x with value = x * 2**-53 for a golden float64 bit pattern in [0, 1)."""
+    hi: int = (bits >> 32) & 4294967295
+    lo: int = bits & 4294967295
+    e: int = (hi >> 20) & 2047
+    if e == 0:
+        return 0
+    frac: int = ((hi & 1048575) + 1048576) * 4294967296 + lo
+    shift: int = 1022 - e
+    if shift >= 63:
+        return 0
+    return frac >> shift
+
+
+def mant32(bits: int) -> int:
+    """The integer x with value = x * 2**-24 for a golden float32 bit pattern in [0, 1)."""
+    e: int = (bits >> 23) & 255
+    if e == 0:
+        return 0
+    shift: int = 126 - e
+    if shift >= 31:
+        return 0
+    return ((bits & 8388607) + 8388608) >> shift
+
+def cmp_mant(name: str, want: list[str], got: list[int], f32: bool) -> None:
+    """Golden float bit patterns against integer mantissas (value = mantissa * 2**-53 or 2**-24)."""
+    exp: list[str] = []
+    for w in want:
+        if f32:
+            exp.append(str(mant32(parse_num(w))))
+        else:
+            exp.append(str(mant64(parse_num(w))))
+    cmp_vals(name, exp, got)
+
+
+def cmp_vals(name: str, want: list[str], got: list[int]) -> None:
+    """Compare golden decimal texts with 64-bit patterns."""
+    if len(want) != len(got):
+        fail(name, -1, "count " + str(len(want)), "count " + str(len(got)))
+        return
+    for i in range(len(want)):
+        st.checks += 1
+        if parse_num(want[i]) != got[i]:
+            fail(name, i, want[i], u64_text(got[i]))
+
+
+def bytes_of_seed32() -> list[int]:
+    s: list[int] = []
+    for i in range(32):
+        s.append(i)
+    return s
+
+
+def seed16() -> list[int]:
+    s: list[int] = []
+    for i in range(16):
+        s.append(i * 3 + 1)
+    return s
+
+
+def seed_value(text: str) -> int:
+    return u64_parse(text)
+
+
+def make_rust(family: str, spec: str) -> Rng:
+    """The generator named by a golden prefix like `pcg64` + `seed42`."""
+    if spec.startswith("seed"):
+        s: int = seed_value(spec[4:])
+        if family == "splitmix64":
+            return splitmix64(s)
+        if family == "pcg32":
+            return pcg32(s)
+        if family == "pcg64":
+            return pcg64(s)
+        if family == "pcg64mcg":
+            return pcg64mcg(s)
+        if family == "pcg64cm":
+            return pcg64cm(s)
+        if family == "xoshiro256pp":
+            return xoshiro256pp(s)
+        if family == "xoshiro256ss":
+            return xoshiro256ss(s)
+        if family == "xoshiro128pp":
+            return xoshiro128pp(s)
+        if family == "small":
+            return small_rng(s)
+        if family == "chacha8":
+            return chacha8(s)
+        if family == "chacha12":
+            return chacha12(s)
+        if family == "chacha20":
+            return chacha20(s)
+        if family == "std":
+            return std_rng(s)
+    if spec == "new42_54":
+        if family == "pcg32":
+            return pcg32_new(42, 54)
+        if family == "pcg64":
+            return pcg64_new(0, 42, 0, 54)
+        if family == "pcg64cm":
+            return pcg64cm_new(0, 42, 0, 54)
+    if spec == "new42":
+        return pcg64mcg_new(0, 42)
+    if spec == "fromseed":
+        if family == "pcg32":
+            return pcg32_from_seed(seed16())
+        if family == "pcg64":
+            return pcg64_from_seed(bytes_of_seed32())
+        if family == "pcg64mcg":
+            return pcg64mcg_from_seed(seed16())
+        if family == "pcg64cm":
+            return pcg64cm_from_seed(bytes_of_seed32())
+        if family == "xoshiro256pp":
+            return xoshiro256pp_from_seed(bytes_of_seed32())
+        if family == "xoshiro256ss":
+            return xoshiro256ss_from_seed(bytes_of_seed32())
+        if family == "xoshiro128pp":
+            return xoshiro128pp_from_seed(seed16())
+        if family == "chacha8":
+            return chacha8_from_seed(bytes_of_seed32())
+        if family == "chacha12":
+            return chacha12_from_seed(bytes_of_seed32())
+        if family == "chacha20":
+            return chacha20_from_seed(bytes_of_seed32())
+        if family == "std":
+            return std_rng_from_seed(bytes_of_seed32())
+    if spec == "zero":
+        return xoshiro256pp_from_seed([0] * 32)
+    if spec == "smallzero":
+        return small_rng_from_seed([0] * 32)
+    if spec == "zeroseed":
+        return chacha20_from_seed([0] * 32)
+    raise ValueError("unknown generator " + family + "." + spec)
+
+
+def run_basic(name: str, family: str, spec: str, kind: str, want: list[str]) -> None:
+    """Lines `family.spec.u32|u64|mixed|bytesN`: each starts from a fresh generator."""
+    r: Rng = make_rust(family, spec)
+    got: list[int] = []
+    if kind == "u32":
+        for i in range(len(want)):
+            got.append(r.next_u32())
+    elif kind == "u64":
+        for i in range(len(want)):
+            got.append(r.next_u64())
+    elif kind == "mixed":
+        for i in range(len(want)):
+            if i % 3 == 1:
+                got.append(r.next_u64())
+            else:
+                got.append(r.next_u32())
+    cmp_vals(name, want, got)
+
+
+def run_bytes(family: str, spec: str, lines: list[list[str]]) -> None:
+    """The bytesN lines of one generator are consecutive draws from one generator."""
+    r: Rng = make_rust(family, spec)
+    for ln in lines:
+        n: int = int(ln[0].split(".")[-1][5:])
+        want: list[str] = ln[1:]
+        got: list[int] = r.fill_bytes(n)
+        cmp_vals(ln[0], want, got)
+
+
+def gen_of_word(name: str) -> Rng:
+    return std_rng(9)
+
+
+def derived_rng(g: str) -> Rng:
+    if g == "pcg64":
+        return pcg64(9)
+    if g == "pcg32":
+        return pcg32(9)
+    if g == "chacha8":
+        return chacha8(9)
+    if g == "xoshiro256pp":
+        return xoshiro256pp(9)
+    return std_rng(9)
+
+
+def run_derived(name: str, r: Rng, tail: str, want: list[str]) -> None:
+    """One `d.<gen>.<test>` line, drawn in file order from the shared generator `r`."""
+    n: int = len(want)
+    got: list[int] = []
+    parts: list[str] = tail.split(".")
+    t: str = parts[0]
+    if t == "f64":
+        for i in range(n):
+            got.append(random_f64_mantissa(r))
+        cmp_mant(name, want, got, False)
+        return
+    if t == "f32":
+        for i in range(n):
+            got.append(random_f32_mantissa(r))
+        cmp_mant(name, want, got, True)
+        return
+    if t == "u8":
+        for i in range(n):
+            got.append(random_u8(r))
+    elif t == "u16":
+        for i in range(n):
+            got.append(random_u16(r))
+    elif t == "i32":
+        for i in range(n):
+            got.append(random_i32(r))
+    elif t == "i64":
+        for i in range(n):
+            got.append(random_i64(r))
+    elif t == "bool":
+        for i in range(n):
+            if random_bool_bit(r):
+                got.append(1)
+            else:
+                got.append(0)
+    elif t == "range_u32":
+        for i in range(n):
+            if parts[1] == "incl_max":
+                got.append(random_range32(r, 0, 4294967295, 32, False))
+            else:
+                got.append(random_range_u32(r, 0, int(parts[1])))
+    elif t == "range_i32":
+        for i in range(n):
+            if parts[1] == "incl_full":
+                got.append(random_range32(r, -2147483648, 2147483647, 32, True))
+            else:
+                got.append(random_range_i32(r, int(parts[1]), int(parts[2])))
+    elif t == "range_u8":
+        for i in range(n):
+            got.append(random_range32(r, int(parts[1]), int(parts[2]), 8, False))
+    elif t == "range_u16":
+        for i in range(n):
+            got.append(random_range32(r, int(parts[1]), int(parts[2]), 16, False))
+    elif t == "range_u64":
+        for i in range(n):
+            if parts[1] == "incl_max":
+                got.append(random_range_u64_incl(r, 0, -1))
+            else:
+                got.append(random_range_u64(r, 0, parse_num(parts[1])))
+    elif t == "range_i64":
+        for i in range(n):
+            got.append(random_range_i64(r, parse_num(parts[1]), parse_num(parts[2])))
+    elif t == "range_usize":
+        for i in range(n):
+            got.append(random_range_usize(r, 0, int(parts[1])))
+    elif t == "uni_u32":
+        u: Uniform32 = uniform32(0, 4294967295, 32, False)
+        if parts[1] != "incl_max":
+            u = uniform32(0, int(parts[1]) - 1, 32, False)
+        for i in range(n):
+            got.append(u.sample(r))
+    elif t == "uni_i32":
+        u2: Uniform32 = uniform32(int(parts[1]), int(parts[2]) - 1, 32, True)
+        for i in range(n):
+            got.append(u2.sample(r))
+    elif t == "uni_u64":
+        u3: Uniform64 = uniform64(0, u64_sub(parse_num(parts[1]), 1))
+        for i in range(n):
+            got.append(u3.sample(r))
+    elif t == "uni_i64":
+        u4: Uniform64 = uniform64(parse_num(parts[1]), u64_sub(parse_num(parts[2]), 1))
+        for i in range(n):
+            got.append(u4.sample(r))
+    elif t == "shuffle":
+        a: list[int] = []
+        for i in range(int(parts[1])):
+            a.append(i)
+        shuffle_ints(r, a)
+        got = a
+    elif t == "partial":
+        b: list[int] = []
+        for i in range(int(parts[1])):
+            b.append(i)
+        partial_shuffle_ints(r, b, int(parts[2]))
+        got = b
+    elif t == "choose":
+        for i in range(n):
+            got.append(100 + random_index(r, 10))
+    elif t == "bool03":
+        for i in range(n):
+            if random_bool_threshold(r, 5534023222112865280):
+                got.append(1)
+            else:
+                got.append(0)
+    elif t == "ratio23":
+        for i in range(n):
+            if random_bool_threshold(r, u64_parse("12297829382473033728")):
+                got.append(1)
+            else:
+                got.append(0)
+    elif t == "bool10":
+        for i in range(n):
+            if random_bool_threshold(r, -1):
+                got.append(1)
+            else:
+                got.append(0)
+    else:
+        raise ValueError("unknown derived test " + t)
+    cmp_vals(name, want, got)
+
+
+def run_special(name: str, want: list[str]) -> bool:
+    """Lines with their own recipe (advance, jump, stream, word position). False if not special."""
+    parts: list[str] = name.split(".")
+    fam: str = parts[0]
+    spec: str = parts[1]
+    r: Rng = splitmix64(0)
+    is32: bool = False
+    if spec == "adv1000":
+        r = pcg32_new(42, 54)
+        pcg_advance(r, 0, 1000)
+        is32 = True
+    elif spec == "adv123456789":
+        r = pcg64_new(0, 42, 0, 54)
+        pcg_advance(r, 0, 123456789)
+    elif spec == "adv77":
+        r = pcg64cm_new(0, 42, 0, 54)
+        pcg_advance(r, 0, 77)
+    elif spec == "adv99":
+        r = pcg64mcg_new(0, 42)
+        pcg_advance(r, 0, 99)
+    elif spec == "jump":
+        r = xoshiro256pp(5)
+        if fam == "xoshiro256ss":
+            r = xoshiro256ss(5)
+        xoshiro256_jump(r, False)
+    elif spec == "longjump":
+        r = xoshiro256pp(5)
+        xoshiro256_jump(r, True)
+    elif spec == "stream" or spec == "wordpos1000" or spec == "wordpos2e40" or spec == "getwordpos37":
+        rounds: int = int(fam[6:])
+        r = chacha_from_seed(bytes_of_seed32(), rounds)
+        is32 = True
+        if spec == "stream":
+            chacha_set_stream(r, parse_num("81985529216486895"))
+        elif spec == "wordpos1000":
+            chacha_set_word_pos(r, 1000)
+        elif spec == "wordpos2e40":
+            chacha_set_word_pos(r, 1099511627776 + 3)
+        else:
+            for i in range(37):
+                r.next_u32()
+            cmp_vals(name, want, [chacha_word_pos(r)])
+            return True
+    else:
+        return False
+    got: list[int] = []
+    for i in range(len(want)):
+        if is32:
+            got.append(r.next_u32())
+        else:
+            got.append(r.next_u64())
+    cmp_vals(name, want, got)
+    return True
+
+
+def read_lines(path: str) -> list[list[str]]:
+    text: str = fs.read_text(path)
+    out: list[list[str]] = []
+    for ln in text.split("\n"):
+        t: str = ln.strip()
+        if t != "":
+            out.append(t.split(" "))
+    return out
+
+
+def run_rust(lines: list[list[str]]) -> None:
+    derived: dict[str, Rng] = {}
+    bytes_groups: dict[str, list[list[str]]] = {}
+    bytes_order: list[str] = []
+    for ln in lines:
+        name: str = ln[0]
+        want: list[str] = ln[1:]
+        if name.startswith("d."):
+            rest: str = name[2:]
+            dot: int = rest.find(".")
+            g: str = rest[0:dot]
+            if g not in derived:
+                derived[g] = derived_rng(g)
+            run_derived(name, derived[g], rest[dot + 1:], want)
+            continue
+        parts: list[str] = name.split(".")
+        if len(parts) >= 3 and parts[2].startswith("bytes"):
+            key: str = parts[0] + "." + parts[1]
+            if key not in bytes_groups:
+                bytes_groups[key] = []
+                bytes_order.append(key)
+            bytes_groups[key].append(ln)
+            continue
+        if run_special(name, want):
+            continue
+        run_basic(name, parts[0], parts[1], parts[2], want)
+    for key in bytes_order:
+        kp: list[str] = key.split(".")
+        run_bytes(kp[0], kp[1], bytes_groups[key])
+
+
+def go_rng(prefix: str) -> Rng:
+    """`pcg.S1.S2` or `chacha8.N` from the Go fixtures."""
+    p: list[str] = prefix.split(".")
+    if p[0] == "pcg":
+        return go_pcg(parse_num(p[1]), parse_num(p[2]))
+    seed: list[int] = []
+    if p[1] == "0":
+        text: str = "chacha8 seed for tigr-random!!!!"
+        for ch in text:
+            seed.append(ord(ch))
+    elif p[1] == "1":
+        for i in range(32):
+            seed.append(i)
+    else:
+        for i in range(32):
+            seed.append((255 - 7 * i) & 255)
+    return go_chacha8(seed)
+
+
+def run_go(lines: list[list[str]]) -> None:
+    derived: dict[str, Rng] = {}
+    reads: dict[str, Rng] = {}
+    for ln in lines:
+        name: str = ln[0]
+        want: list[str] = ln[1:]
+        parts: list[str] = name.split(".")
+        if parts[0] == "pcg":
+            prefix: str = parts[0] + "." + parts[1] + "." + parts[2]
+            tail: str = ".".join(parts[3:])
+        else:
+            prefix = parts[0] + "." + parts[1]
+            tail = ".".join(parts[2:])
+        if tail.startswith("fresh."):
+            fr: Rng = go_rng(prefix)
+            if tail == "fresh.float64":
+                fg: list[int] = []
+                for i in range(len(want)):
+                    fg.append(go_float64_mantissa(fr))
+                cmp_mant(name, want, fg, False)
+            elif tail == "fresh.float32":
+                fg2: list[int] = []
+                for i in range(len(want)):
+                    fg2.append(go_float32_mantissa(fr))
+                cmp_mant(name, want, fg2, True)
+            else:
+                st.skipped += len(want)
+            continue
+        if tail == "raw":
+            r: Rng = go_rng(prefix)
+            got: list[int] = []
+            for i in range(len(want)):
+                got.append(r.next_u64())
+            cmp_vals(name, want, got)
+            continue
+        if tail.startswith("read"):
+            if prefix not in reads:
+                reads[prefix] = go_rng(prefix)
+            cmp_vals(name, want, reads[prefix].fill_bytes(int(tail[4:])))
+            continue
+        if prefix not in derived:
+            derived[prefix] = go_rng(prefix)
+        r2: Rng = derived[prefix]
+        tp: list[str] = tail.split(".")
+        t: str = tp[0]
+        n: int = len(want)
+        got2: list[int] = []
+        if t == "uint64":
+            for i in range(n):
+                got2.append(r2.next_u64())
+        elif t == "uint32":
+            for i in range(n):
+                got2.append(r2.next_u32())
+        elif t == "int64" or t == "int":
+            for i in range(n):
+                got2.append(go_int64(r2))
+        elif t == "int32":
+            for i in range(n):
+                got2.append(go_int32(r2))
+        elif t == "uint":
+            for i in range(n):
+                got2.append(r2.next_u64())
+        elif t == "float64":
+            for i in range(n):
+                got2.append(go_float64_mantissa(r2))
+            cmp_mant(name, want, got2, False)
+            continue
+        elif t == "float32":
+            for i in range(n):
+                got2.append(go_float32_mantissa(r2))
+            cmp_mant(name, want, got2, True)
+            continue
+        elif t == "intn" or t == "int64n" or t == "uint64n" or t == "uint32n" or t == "int32n":
+            for i in range(n):
+                got2.append(go_uint64n(r2, parse_num(tp[1])))
+        elif t == "perm":
+            got2 = go_perm(r2, int(tp[1]))
+        elif t == "shuffle":
+            a: list[int] = []
+            for i in range(int(tp[1])):
+                a.append(i * 10)
+            go_shuffle_ints(r2, a)
+            got2 = a
+
+        else:
+            raise ValueError("unknown Go test " + t)
+        cmp_vals(name, want, got2)
+
+
+def main() -> int:
+    run_rust(read_lines("tests/golden_rust.txt"))
+    rust_checks: int = st.checks
+    run_go(read_lines("tests/golden_go.txt"))
+    print("rust checks:", rust_checks, "go checks:", st.checks - rust_checks, "skipped:", st.skipped, "failures:", st.failures)
+    if st.failures > 0:
+        return 1
+    print("tigr-random golden tests passed")
+    return 0
+
+
+sys.exit(main())

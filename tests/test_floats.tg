@@ -1,0 +1,171 @@
+﻿"""Float golden tests (Windows only: the Linux build of Tigr 0.2.4 has no float support).
+
+Checks `rand.floats` against the golden floats of rand 0.10.5 (`random::<f64>`, `random::<f32>`)
+and Go 1.27.4 (`Float64`, `Float32`, `NormFloat64`, `ExpFloat64`), comparing the exact bit pattern.
+Run from the repository root: daomai run --strict --path . tests/test_floats.tg
+"""
+
+import fs
+import sys
+from rand import *
+from rand.floats import *
+
+
+class Stats:
+    failures: int
+    checks: int
+
+    def __init__(self) -> None:
+        self.failures = 0
+        self.checks = 0
+
+
+st: Stats = Stats()
+
+
+def pow2(k: int) -> float:
+    x: float = 1.0
+    if k >= 0:
+        for i in range(k):
+            x = x * 2.0
+    else:
+        for i in range(-k):
+            x = x * 0.5
+    return x
+
+
+def f64_from_bits(b: int) -> float:
+    hi: int = (b >> 32) & 4294967295
+    lo: int = b & 4294967295
+    e: int = (hi >> 20) & 2047
+    mant: float = float((hi & 1048575) * 4294967296 + lo)
+    v: float = 0.0
+    if e == 0:
+        v = mant * pow2(-1074)
+    else:
+        v = (mant + 4503599627370496.0) * pow2(e - 1075)
+    if hi >= 2147483648:
+        return -v
+    return v
+
+
+def f32_from_bits(b: int) -> float:
+    e: int = (b >> 23) & 255
+    m: int = b & 8388607
+    v: float = 0.0
+    if e == 0:
+        v = float(m) * pow2(-149)
+    else:
+        v = float(m + 8388608) * pow2(e - 150)
+    if b >= 2147483648:
+        return -v
+    return v
+
+
+def cmp(name: str, want: list[str], got: list[float], f32: bool) -> None:
+    if len(want) != len(got):
+        print("FAIL", name, "count", len(want), len(got))
+        st.failures += 1
+        return
+    bad: int = 0
+    for i in range(len(want)):
+        st.checks += 1
+        b: int = u64_parse(want[i])
+        w: float = 0.0
+        if f32:
+            w = f32_from_bits(b)
+        else:
+            w = f64_from_bits(b)
+        if w != got[i]:
+            bad += 1
+            if bad == 1:
+                print("FAIL", name, "#" + str(i), "want", w, "got", got[i])
+    if bad > 0:
+        st.failures += bad
+
+
+def go_rng(prefix: str) -> Rng:
+    p: list[str] = prefix.split(".")
+    if p[0] == "pcg":
+        return go_pcg(u64_parse(p[1]), u64_parse(p[2]))
+    seed: list[int] = []
+    if p[1] == "0":
+        for ch in "chacha8 seed for tigr-random!!!!":
+            seed.append(ord(ch))
+    else:
+        for i in range(32):
+            seed.append(i)
+    return go_chacha8(seed)
+
+
+def derived_rng(g: str) -> Rng:
+    if g == "pcg64":
+        return pcg64(9)
+    if g == "pcg32":
+        return pcg32(9)
+    if g == "chacha8":
+        return chacha8(9)
+    if g == "xoshiro256pp":
+        return xoshiro256pp(9)
+    return std_rng(9)
+
+
+def main() -> int:
+    for ln in fs.read_text("tests/golden_rust.txt").split("\n"):
+        t: str = ln.strip()
+        if t == "":
+            continue
+        parts: list[str] = t.split(" ")
+        name: str = parts[0]
+        if name.startswith("d.") and name.endswith(".f64"):
+            r: Rng = derived_rng(name[2:len(name) - 4])
+            got: list[float] = []
+            for i in range(len(parts) - 1):
+                got.append(random_f64(r))
+            cmp(name, parts[1:], got, False)
+        elif name.startswith("d.") and name.endswith(".f32"):
+            # the f32 line comes right after the f64 line, so skip 8 u64 draws first
+            r2: Rng = derived_rng(name[2:len(name) - 4])
+            for i in range(8):
+                random_f64(r2)
+            got2: list[float] = []
+            for i in range(len(parts) - 1):
+                got2.append(random_f32(r2))
+            cmp(name, parts[1:], got2, True)
+    for ln in fs.read_text("tests/golden_go.txt").split("\n"):
+        t2: str = ln.strip()
+        if t2 == "":
+            continue
+        p2: list[str] = t2.split(" ")
+        nm: str = p2[0]
+        idx: int = nm.find(".fresh.")
+        if idx < 0:
+            continue
+        kind: str = nm[idx + 7:]
+        g: Rng = go_rng(nm[0:idx])
+        out: list[float] = []
+        n: int = len(p2) - 1
+        if kind == "float64":
+            for i in range(n):
+                out.append(go_float64(g))
+            cmp(nm, p2[1:], out, False)
+        elif kind == "float32":
+            for i in range(n):
+                out.append(go_float32(g))
+            cmp(nm, p2[1:], out, True)
+        elif kind == "norm":
+            for i in range(n):
+                out.append(go_norm_float64(g))
+            cmp(nm, p2[1:], out, False)
+        elif kind == "exp":
+            for i in range(n):
+                out.append(go_exp_float64(g))
+            cmp(nm, p2[1:], out, False)
+    print("float checks:", st.checks, "failures:", st.failures)
+    if st.failures > 0:
+        return 1
+    print("tigr-random float tests passed")
+    return 0
+
+
+sys.exit(main())

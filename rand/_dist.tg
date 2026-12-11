@@ -1,0 +1,499 @@
+﻿"""Floats, unbiased integer ranges, shuffles and Bernoulli draws, with the algorithms of rand 0.10 and Go.
+
+Rust (rand 0.10.5): `random::<f64>` / `random::<f32>`, `random_range` (Canon's single sample
+method for 8, 16, 32 and 64 bit integers, `usize` switching to 64 bit above 2**32 - 1),
+`Uniform` (Lemire's widening multiply with exact rejection), `shuffle` / `partial_shuffle` (the
+`IncreasingUniform` chooser), `choose`, `random_bool`, `random_ratio`.
+Go (math/rand/v2): `Float64`, `Float32`, `Uint64N` family (`uint64n`), `Perm`, `Shuffle`.
+
+64-bit values are signed ints holding the same bits (see `rand._u64`). A `u64` above 2**63 - 1 is
+passed as its negative pattern; `u64_text` prints it back.
+"""
+
+from rand._u64 import *
+from rand._rng import *
+
+
+# ---------------------------------------------------------------- 64-bit helpers
+
+def u64_neg(x: int) -> int:
+    """Wrapping -x of a 64-bit pattern."""
+    return u64_sub(0, x)
+
+
+def u64_mod(a: int, b: int) -> int:
+    """Unsigned a % b of 64-bit patterns (b must not be 0)."""
+    rh: int = 0
+    rl: int = 0
+    bh: int = (b >> 32) & 4294967295
+    bl: int = b & 4294967295
+    ah: int = (a >> 32) & 4294967295
+    al: int = a & 4294967295
+    i: int = 63
+    while i >= 0:
+        top: int = rh >> 31
+        bit: int = 0
+        if i >= 32:
+            bit = (ah >> (i - 32)) & 1
+        else:
+            bit = (al >> i) & 1
+        rh = ((rh << 1) & 4294967295) | (rl >> 31)
+        rl = ((rl << 1) & 4294967295) | bit
+        if top == 1 or rh > bh or (rh == bh and rl >= bl):
+            rl -= bl
+            borrow: int = 0
+            if rl < 0:
+                rl += 4294967296
+                borrow = 1
+            rh = (rh - bh - borrow) & 4294967295
+        i -= 1
+    return pack64(rh, rl)
+
+
+def wmul64(xh: int, xl: int, nh: int, nl: int, out: list[int]) -> None:
+    """The 128-bit product of two 64-bit values: out = [high.hi, high.lo, low.hi, low.lo]."""
+    ll_h: int = mulhi32(xl, nl)
+    ll_l: int = mullo32(xl, nl)
+    lh_h: int = mulhi32(xl, nh)
+    lh_l: int = mullo32(xl, nh)
+    hl_h: int = mulhi32(xh, nl)
+    hl_l: int = mullo32(xh, nl)
+    hh_h: int = mulhi32(xh, nh)
+    hh_l: int = mullo32(xh, nh)
+    w1: int = ll_h + lh_l + hl_l
+    w2: int = lh_h + hl_h + hh_l + (w1 >> 32)
+    out[3] = ll_l
+    out[2] = w1 & 4294967295
+    out[1] = w2 & 4294967295
+    out[0] = (hh_h + (w2 >> 32)) & 4294967295
+
+
+# ---------------------------------------------------------------- floats and plain draws
+
+def random_f64_mantissa(r: Rng) -> int:
+    """rand `random::<f64>()` as an integer: the top 53 bits of a u64. The float is this value times 2**-53 (see `rand.floats`)."""
+    r.gen64()
+    return (r.oh >> 11) * 4294967296 + (((r.oh & 2047) << 21) | (r.ol >> 11))
+
+
+def random_f32_mantissa(r: Rng) -> int:
+    """rand `random::<f32>()` as an integer: the top 24 bits of a u32. The float is this value times 2**-24."""
+    return r.next_u32() >> 8
+
+
+def go_float64_mantissa(r: Rng) -> int:
+    """Go `Rand.Float64` as an integer: the LOW 53 bits of a u64. The float is this value divided by 2**53."""
+    r.gen64()
+    return (r.oh & 2097151) * 4294967296 + r.ol
+
+
+def go_float32_mantissa(r: Rng) -> int:
+    """Go `Rand.Float32` as an integer: the low 24 bits of `Uint32()`. The float is this value divided by 2**24."""
+    r.gen64()
+    return r.oh & 16777215
+
+def random_u8(r: Rng) -> int:
+    """rand `random::<u8>()` (the low byte of a u32)."""
+    return r.next_u32() & 255
+
+
+def random_u16(r: Rng) -> int:
+    """rand `random::<u16>()` (the low half of a u32)."""
+    return r.next_u32() & 65535
+
+
+def random_i32(r: Rng) -> int:
+    """rand `random::<i32>()` (a u32 reinterpreted)."""
+    v: int = r.next_u32()
+    if v >= 2147483648:
+        return v - 4294967296
+    return v
+
+
+def random_i64(r: Rng) -> int:
+    """rand `random::<i64>()` (a u64 reinterpreted: the signed int itself)."""
+    return r.next_u64()
+
+
+def random_bool_bit(r: Rng) -> bool:
+    """rand `random::<bool>()`: the sign bit of a u32."""
+    return r.next_u32() >= 2147483648
+
+
+def go_int64(r: Rng) -> int:
+    """Go `Rand.Int64`: a u64 with the top bit cleared."""
+    r.gen64()
+    return pack64(r.oh & 2147483647, r.ol)
+
+
+def go_int32(r: Rng) -> int:
+    """Go `Rand.Int32`: the top 31 bits of a u64."""
+    r.gen64()
+    return r.oh >> 1
+
+
+# ---------------------------------------------------------------- ranges (Rust)
+
+def random_range32(r: Rng, low: int, high: int, bits: int, signed: bool) -> int:
+    """rand `random_range(low..=high)` for u8/u16/u32 (`signed` False) or i8/i16/i32 (`signed` True).
+
+    `bits` is 8, 16 or 32. Canon's method over a u32 sample, as rand's `sample_single_inclusive`
+    (its bias is below 2**-32 for u32 and smaller for the narrower types). The full range returns
+    a plain `random::<T>()`. Raises ValueError when `low > high`.
+    """
+    if low > high:
+        raise ValueError("random_range: empty range")
+    mask: int = (1 << bits) - 1
+    rng: int = (high - low + 1) & mask
+    if rng == 0:
+        v: int = r.next_u32() & mask
+        if signed and v >= (1 << (bits - 1)):
+            v -= (1 << bits)
+        return v
+    x: int = r.next_u32()
+    res: int = mulhi32(x, rng)
+    lo: int = mullo32(x, rng)
+    if lo > ((4294967296 - rng) & 4294967295):
+        nh: int = mulhi32(r.next_u32(), rng)
+        if lo + nh > 4294967295:
+            res += 1
+    return low + res
+
+
+def random_range_u32(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..high)` for u32 (exclusive end). Raises ValueError when low >= high."""
+    if low >= high:
+        raise ValueError("random_range: empty range")
+    return random_range32(r, low, high - 1, 32, False)
+
+
+def random_range_i32(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..high)` for i32 (exclusive end). Raises ValueError when low >= high."""
+    if low >= high:
+        raise ValueError("random_range: empty range")
+    return random_range32(r, low, high - 1, 32, True)
+
+
+def random_range64(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..=high)` for u64 and i64 (both are the same bits; Canon's method).
+
+    `low` and `high` are 64-bit patterns. For u64 values above 2**63 - 1 pass the negative
+    pattern; the bounds are compared in the type's own order by the caller (use
+    `random_range_u64` or `random_range_i64`). The full range returns a plain u64.
+    """
+    rng: int = u64_add(u64_sub(high, low), 1)
+    if rng == 0:
+        return r.next_u64()
+    r.gen64()
+    xh: int = r.oh
+    xl: int = r.ol
+    nh: int = (rng >> 32) & 4294967295
+    nl: int = rng & 4294967295
+    w: list[int] = r.w
+    wmul64(xh, xl, nh, nl, w)
+    res: int = pack64(w[0], w[1])
+    lo: int = pack64(w[2], w[3])
+    if u64_lt(u64_neg(rng), lo):
+        r.gen64()
+        wmul64(r.oh, r.ol, nh, nl, w)
+        nhi: int = pack64(w[0], w[1])
+        # overflow when lo + nhi does not fit in 64 bits
+        if u64_lt(u64_add(lo, nhi), lo):
+            res = u64_add(res, 1)
+    return u64_add(low, res)
+
+
+def random_range_u64(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..high)` for u64 (exclusive end, unsigned order). Raises ValueError when low >= high."""
+    if not u64_lt(low, high):
+        raise ValueError("random_range: empty range")
+    return random_range64(r, low, u64_sub(high, 1))
+
+
+def random_range_u64_incl(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..=high)` for u64 (unsigned order)."""
+    if u64_lt(high, low):
+        raise ValueError("random_range: empty range")
+    return random_range64(r, low, high)
+
+
+def random_range_i64(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..high)` for i64 (exclusive end). Raises ValueError when low >= high."""
+    if low >= high:
+        raise ValueError("random_range: empty range")
+    return random_range64(r, low, high - 1)
+
+
+def random_range_i64_incl(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..=high)` for i64."""
+    if low > high:
+        raise ValueError("random_range: empty range")
+    return random_range64(r, low, high)
+
+
+def random_range_usize(r: Rng, low: int, high: int) -> int:
+    """rand `random_range(low..high)` for usize on a 64-bit target (values below 2**63)."""
+    if low >= high:
+        raise ValueError("random_range: empty range")
+    if high > 4294967295:
+        return random_range64(r, low, high - 1)
+    return random_range32(r, low, high - 1, 32, False)
+
+
+def random_index(r: Rng, n: int) -> int:
+    """rand `slice.choose` index: `random_range(0..n)` as usize. Raises ValueError for n <= 0."""
+    return random_range_usize(r, 0, n)
+
+
+# ---------------------------------------------------------------- Uniform (exact, Lemire)
+
+class Uniform32:
+    """rand `Uniform::new` / `new_inclusive` for 8, 16 and 32 bit integers: exact rejection sampling.
+
+    Build with `uniform32`; draw with `sample`. Each sample takes one u32 (more only on the rare rejection).
+    """
+
+    low: int
+    rng: int
+    thresh: int
+    mask: int
+    bits: int
+    signed: bool
+
+    def __init__(self, low: int, rng: int, thresh: int, bits: int, signed: bool) -> None:
+        self.low = low
+        self.rng = rng
+        self.thresh = thresh
+        self.bits = bits
+        self.mask = (1 << bits) - 1
+        self.signed = signed
+
+    def sample(self, r: Rng) -> int:
+        """One value in [low, high]."""
+        if self.rng == 0:
+            v: int = r.next_u32() & self.mask
+            if self.signed and v >= (1 << (self.bits - 1)):
+                v -= (1 << self.bits)
+            return v
+        while True:
+            x: int = r.next_u32()
+            lo: int = mullo32(x, self.rng)
+            if lo >= self.thresh:
+                return self.low + mulhi32(x, self.rng)
+        return 0
+
+
+def uniform32(low: int, high: int, bits: int, signed: bool) -> Uniform32:
+    """A `Uniform32` over the inclusive range [low, high]. Raises ValueError when low > high."""
+    if low > high:
+        raise ValueError("Uniform: empty range")
+    mask: int = (1 << bits) - 1
+    rng: int = (high - low + 1) & mask
+    thresh: int = 0
+    if rng > 0:
+        thresh = (4294967296 - rng) % rng
+    return Uniform32(low, rng, thresh, bits, signed)
+
+
+class Uniform64:
+    """rand `Uniform` for u64 and i64: exact rejection sampling over 64-bit patterns. Build with `uniform64`."""
+
+    low: int
+    rng: int
+    thresh: int
+
+    def __init__(self, low: int, rng: int, thresh: int) -> None:
+        self.low = low
+        self.rng = rng
+        self.thresh = thresh
+
+    def sample(self, r: Rng) -> int:
+        """One value in [low, high] (a 64-bit pattern)."""
+        if self.rng == 0:
+            return r.next_u64()
+        nh: int = (self.rng >> 32) & 4294967295
+        nl: int = self.rng & 4294967295
+        w: list[int] = r.w
+        while True:
+            r.gen64()
+            wmul64(r.oh, r.ol, nh, nl, w)
+            if not u64_lt(pack64(w[2], w[3]), self.thresh):
+                return u64_add(self.low, pack64(w[0], w[1]))
+        return 0
+
+
+def uniform64(low: int, high: int) -> Uniform64:
+    """A `Uniform64` over [low, high] (64-bit patterns; the caller ensures low <= high in the type's order)."""
+    rng: int = u64_add(u64_sub(high, low), 1)
+    thresh: int = 0
+    if rng != 0:
+        thresh = u64_mod(u64_neg(rng), rng)
+    return Uniform64(low, rng, thresh)
+
+
+# ---------------------------------------------------------------- shuffle, choose, Bernoulli (Rust)
+
+def _bound_u32(m: int) -> list[int]:
+    """rand `calculate_bound_u32`: the largest product m * (m+1) * ... that fits a u32, and its factor count."""
+    product: int = m
+    current: int = m + 1
+    while product * current <= 4294967295:
+        product = product * current
+        current += 1
+    return [product, current - m]
+
+
+def shuffle_swaps(r: Rng, n: int, amount: int) -> list[int]:
+    """The partner indices of rand's `partial_shuffle(rng, amount)` over `n` elements.
+
+    The result has `min(amount, n)` entries; entry `k` is `j` for the swap of position
+    `i = n - len + k` with position `j` (`swap(i, j)` in order). With `amount >= n` this is `shuffle`.
+    Needs `n < 2**32`.
+    """
+    out: list[int] = []
+    if amount > n:
+        amount = n
+    start: int = n - amount
+    cn: int = start
+    chunk: int = 0
+    remaining: int = 0
+    if cn == 0:
+        remaining = 1
+    i: int = start
+    while i < n:
+        next_n: int = cn + 1
+        nrem: int = 0
+        if remaining > 0:
+            nrem = remaining - 1
+        else:
+            b: list[int] = _bound_u32(next_n)
+            chunk = random_range32(r, 0, b[0] - 1, 32, False)
+            nrem = b[1] - 1
+        idx: int = 0
+        if nrem == 0:
+            idx = chunk
+        else:
+            idx = chunk % next_n
+            chunk = chunk // next_n
+        remaining = nrem
+        cn = next_n
+        out.append(idx)
+        i += 1
+    return out
+
+
+def shuffle_ints(r: Rng, a: list[int]) -> None:
+    """rand `SliceRandom::shuffle` on a list of ints (in place)."""
+    n: int = len(a)
+    if n <= 1:
+        return
+    sw: list[int] = shuffle_swaps(r, n, n)
+    for i in range(n):
+        j: int = sw[i]
+        t: int = a[i]
+        a[i] = a[j]
+        a[j] = t
+
+
+def partial_shuffle_ints(r: Rng, a: list[int], amount: int) -> None:
+    """rand `partial_shuffle(rng, amount)` on a list of ints: the last `amount` entries are the sample."""
+    n: int = len(a)
+    if amount > n:
+        amount = n
+    sw: list[int] = shuffle_swaps(r, n, amount)
+    base: int = n - amount
+    for k in range(amount):
+        i: int = base + k
+        j: int = sw[k]
+        t: int = a[i]
+        a[i] = a[j]
+        a[j] = t
+
+
+def shuffle_strs(r: Rng, a: list[str]) -> None:
+    """rand `shuffle` on a list of strings (in place)."""
+    n: int = len(a)
+    if n <= 1:
+        return
+    sw: list[int] = shuffle_swaps(r, n, n)
+    for i in range(n):
+        j: int = sw[i]
+        t: str = a[i]
+        a[i] = a[j]
+        a[j] = t
+
+
+def random_bool_threshold(r: Rng, p_int: int) -> bool:
+    """rand `Bernoulli::sample`: true when a fresh u64 is below `p_int` (a 64-bit pattern, unsigned order).
+
+    `p_int` is `(p * 2**64) as u64` (`rand.floats.bernoulli_threshold`); the special value
+    2**64 - 1 (pattern -1) means "always true" and draws nothing, like rand's `ALWAYS_TRUE`.
+    """
+    if p_int == -1:
+        return True
+    r.gen64()
+    return u64_lt(pack64(r.oh, r.ol), p_int)
+
+# ---------------------------------------------------------------- Go math/rand/v2
+
+def go_uint64n(r: Rng, n: int) -> int:
+    """Go `Rand.Uint64N(n)`, which `IntN`, `Int64N`, `Int32N`, `Uint32N` and `UintN` all use on a 64-bit machine.
+
+    `n` is a 64-bit pattern, not 0. Exact: widening multiply with rejection.
+    """
+    if n == 0:
+        raise ValueError("invalid argument to Uint64N")
+    nm1: int = u64_sub(n, 1)
+    if (n & nm1) == 0:
+        return r.next_u64() & nm1
+    nh: int = (n >> 32) & 4294967295
+    nl: int = n & 4294967295
+    w: list[int] = r.w
+    r.gen64()
+    wmul64(r.oh, r.ol, nh, nl, w)
+    lo: int = pack64(w[2], w[3])
+    if u64_lt(lo, n):
+        thresh: int = u64_mod(u64_neg(n), n)
+        while u64_lt(lo, thresh):
+            r.gen64()
+            wmul64(r.oh, r.ol, nh, nl, w)
+            lo = pack64(w[2], w[3])
+    return pack64(w[0], w[1])
+
+
+def go_intn(r: Rng, n: int) -> int:
+    """Go `Rand.IntN(n)` for 0 < n < 2**63; `Int64N`, `Int32N` and `Uint32N` give the same values."""
+    if n <= 0:
+        raise ValueError("invalid argument to IntN")
+    return go_uint64n(r, n)
+
+
+def go_shuffle_swaps(r: Rng, n: int) -> list[int]:
+    """Go `Rand.Shuffle(n, swap)`: the `j` for `swap(i, j)`, for i = n-1 down to 1 (entry k is for i = n-1-k)."""
+    out: list[int] = []
+    i: int = n - 1
+    while i > 0:
+        out.append(go_uint64n(r, i + 1))
+        i -= 1
+    return out
+
+
+def go_shuffle_ints(r: Rng, a: list[int]) -> None:
+    """Go `Rand.Shuffle` on a list of ints (in place)."""
+    n: int = len(a)
+    sw: list[int] = go_shuffle_swaps(r, n)
+    for k in range(len(sw)):
+        i: int = n - 1 - k
+        j: int = sw[k]
+        t: int = a[i]
+        a[i] = a[j]
+        a[j] = t
+
+
+def go_perm(r: Rng, n: int) -> list[int]:
+    """Go `Rand.Perm(n)`."""
+    p: list[int] = []
+    for i in range(n):
+        p.append(i)
+    go_shuffle_ints(r, p)
+    return p

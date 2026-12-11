@@ -1,0 +1,85 @@
+﻿"""Benchmark worker: `bench_work NAME COUNT` draws COUNT values and prints a checksum.
+
+No timing inside (the Linux build of Tigr 0.2.4 has no floats, hence no clock): tests/bench.ps1
+times each run from outside and tests/bench.sh does the same in WSL.
+NAME is a generator (`splitmix`, `pcg32`, `pcg64`, `pcg64mcg`, `pcg64cm`, `xoshiro256pp`,
+`xoshiro256ss`, `xoshiro128pp`, `chacha8`, `chacha12`, `chacha20`, `gopcg`, `gochacha8`) or an
+algorithm (`range32`, `range64`, `gointn`, `shuffle`, `bytes`).
+"""
+
+import sys
+from rand import *
+
+
+def make(name: str) -> Rng:
+    if name == "splitmix":
+        return splitmix64(1)
+    if name == "pcg32":
+        return pcg32(1)
+    if name == "pcg64":
+        return pcg64(1)
+    if name == "pcg64mcg":
+        return pcg64mcg(1)
+    if name == "pcg64cm":
+        return pcg64cm(1)
+    if name == "xoshiro256pp":
+        return xoshiro256pp(1)
+    if name == "xoshiro256ss":
+        return xoshiro256ss(1)
+    if name == "xoshiro128pp":
+        return xoshiro128pp(1)
+    if name == "chacha8":
+        return chacha8(1)
+    if name == "chacha12":
+        return chacha12(1)
+    if name == "chacha20":
+        return chacha20(1)
+    if name == "gopcg":
+        return go_pcg(1, 2)
+    if name == "gochacha8":
+        seed: list[int] = []
+        for i in range(32):
+            seed.append(i)
+        return go_chacha8(seed)
+    return pcg64(1)
+
+
+def main() -> int:
+    name: str = "pcg64"
+    count: int = 1000000
+    n: int = len(sys.argv)
+    if n >= 2:
+        name = sys.argv[n - 2]
+        count = int(sys.argv[n - 1])
+    r: Rng = make(name)
+    acc: int = 0
+    if name == "range32":
+        for i in range(count):
+            acc ^= random_range32(r, 0, 999999, 32, False)
+    elif name == "range64":
+        for i in range(count):
+            acc ^= random_range64(r, 0, 999999999999)
+    elif name == "gointn":
+        for i in range(count):
+            acc ^= go_uint64n(r, 1000003)
+    elif name == "shuffle":
+        a2: list[int] = []
+        for i in range(count):
+            a2.append(i)
+        shuffle_ints(r, a2)
+        acc = a2[0] ^ a2[count // 2]
+    elif name == "bytes":
+        b: list[int] = r.fill_bytes(count)
+        for x in b:
+            acc ^= x
+    elif name == "pcg32" or name == "xoshiro128pp":
+        for i in range(count):
+            acc ^= r.next_u32()
+    else:
+        for i in range(count):
+            acc ^= r.next_u64()
+    print(name, count, acc)
+    return 0
+
+
+sys.exit(main())

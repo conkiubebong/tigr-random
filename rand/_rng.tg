@@ -1,0 +1,1059 @@
+﻿"""Pseudo-random generators with the exact output of the Rust and Go originals.
+
+One `Rng` class holds every generator: Tigr 0.2.4 has no wrapping integers and its Linux build
+cannot call overridden methods (`call_virtual` is outside the SSA pipeline), so a base class with
+subclasses is not an option. `Rng.kind` selects the algorithm; all state lives in 32-bit limbs in
+plain ints (see `rand._u64`).
+
+Rust: rand_core `seed_from_u64`, rand_pcg (`Lcg64Xsh32`, `Lcg128Xsl64`, `Mcg128Xsl64`,
+`Lcg128CmDxsm64`), rand_xoshiro (`SplitMix64`, `Xoshiro256PlusPlus`, `Xoshiro256StarStar`,
+`Xoshiro128PlusPlus`), rand_chacha (`ChaCha8Rng`, `ChaCha12Rng`, `ChaCha20Rng`); `StdRng` is
+ChaCha12 and `SmallRng` is Xoshiro256++. Go: `math/rand/v2` `PCG` and `ChaCha8`.
+"""
+
+from rand._u64 import *
+
+K_SPLITMIX: int = 1
+K_PCG32: int = 2
+K_PCG64: int = 3
+K_PCG64MCG: int = 4
+K_PCG64CM: int = 5
+K_XO256PP: int = 6
+K_XO256SS: int = 7
+K_XO128PP: int = 8
+K_CHACHA: int = 9
+K_GO_PCG: int = 10
+K_GO_CHACHA8: int = 11
+
+# 0x2360ED051FC65DA44385DF649FCCF645 as 32-bit limbs, least significant first
+_MUL128: list[int] = [0x9FCCF645, 0x4385DF64, 0x1FC65DA4, 0x2360ED05]
+# 0xDA942042E4DD58B5, the "cheap" 64-bit multiplier of PCG
+_MULCM: list[int] = [0xE4DD58B5, 0xDA942042, 0, 0]
+_ZERO128: list[int] = [0, 0, 0, 0]
+_GO_INC: list[int] = [0xF767814F, 0x14057B7E, 0x4C957F2D, 0x5851F42D]
+_CHACHA_CONST: list[int] = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+
+
+class Rng:
+    """A seeded generator. Build one with the constructor functions of this module.
+
+    `kind` is one of the `K_*` constants. `oh:ol` is the last 64-bit output as two halves
+    (after `gen64`). The other fields are private state.
+    """
+
+    kind: int
+    rounds: int
+    s: list[int]
+    buf: list[int]
+    bi: int
+    bn: int
+    c: int
+    oh: int
+    ol: int
+    rbuf: list[int]
+    rlen: int
+    w: list[int]
+
+    def __init__(self, kind: int) -> None:
+        self.kind = kind
+        self.rounds = 0
+        self.s = []
+        self.buf = []
+        self.bi = 0
+        self.bn = 0
+        self.c = 0
+        self.oh = 0
+        self.ol = 0
+        self.rbuf = []
+        self.rlen = 0
+        self.w = [0, 0, 0, 0]
+
+    def clone(self) -> Rng:
+        """An independent copy at the same position."""
+        o: Rng = Rng(self.kind)
+        o.rounds = self.rounds
+        o.s = self.s.copy()
+        o.buf = self.buf.copy()
+        o.bi = self.bi
+        o.bn = self.bn
+        o.c = self.c
+        o.oh = self.oh
+        o.ol = self.ol
+        o.rbuf = self.rbuf.copy()
+        o.rlen = self.rlen
+        return o
+
+    def next_u32(self) -> int:
+        """The next 32-bit output, 0 .. 4294967295 (Go: `Rand.Uint32`, the high half of a word)."""
+        k: int = self.kind
+        if k == 9:
+            return _chacha_word(self)
+        if k == 2:
+            return _pcg32_next(self)
+        if k == 8:
+            return _xo128_next(self)
+        if k == 1:
+            return _splitmix_next32(self)
+        _gen64(self)
+        if k == 6 or k == 7 or k == 10 or k == 11:
+            return self.oh
+        return self.ol
+
+    def next_u64(self) -> int:
+        """The next 64-bit output as a signed int with the same bits (`u64_text` prints it unsigned)."""
+        _gen64(self)
+        return pack64(self.oh, self.ol)
+
+    def gen64(self) -> None:
+        """Advance one 64-bit output and leave it in `oh` (high half) and `ol` (low half)."""
+        _gen64(self)
+
+    def fill_bytes(self, count: int) -> list[int]:
+        """`count` bytes, taken from whole words like rand_core `fill_bytes_via_next_word`.
+
+        Go ChaCha8 keeps the unread part of the last word for the next call, like `ChaCha8.Read`.
+        """
+        out: list[int] = []
+        k: int = self.kind
+        if k == 11:
+            return _go_read(self, count)
+        if k == 9 or k == 2 or k == 8:
+            while len(out) < count:
+                w: int = self.next_u32()
+                for j in range(4):
+                    if len(out) < count:
+                        out.append((w >> (8 * j)) & 255)
+            return out
+        while len(out) < count:
+            _gen64(self)
+            for j in range(8):
+                if len(out) < count:
+                    if j < 4:
+                        out.append((self.ol >> (8 * j)) & 255)
+                    else:
+                        out.append((self.oh >> (8 * (j - 4))) & 255)
+        return out
+
+
+def _gen64(r: Rng) -> None:
+    k: int = r.kind
+    if k == 6:
+        _xo256pp_next(r)
+    elif k == 3:
+        _pcg64_next(r)
+    elif k == 10:
+        _gopcg_next(r)
+    elif k == 1:
+        _splitmix_next(r)
+    elif k == 7:
+        _xo256ss_next(r)
+    elif k == 5:
+        _pcg64cm_next(r)
+    elif k == 4:
+        _pcg64mcg_next(r)
+    elif k == 11:
+        _gochacha_next(r)
+    else:
+        # two 32-bit words, low word first (rand_core next_u64_via_u32, BlockRng)
+        lo: int = r.next_u32()
+        hi: int = r.next_u32()
+        r.ol = lo
+        r.oh = hi
+
+
+# ---------------------------------------------------------------- SplitMix64 (rand_xoshiro)
+
+def _splitmix_step(r: Rng) -> None:
+    # x += 0x9e3779b97f4a7c15
+    l: int = r.s[0] + 0x7F4A7C15
+    r.s[0] = l & 4294967295
+    r.s[1] = (r.s[1] + 0x9E3779B9 + (l >> 32)) & 4294967295
+
+
+def _splitmix_next(r: Rng) -> None:
+    _splitmix_step(r)
+    h: int = r.s[1]
+    l: int = r.s[0]
+    # z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    nh: int = h ^ shr64_hi(h, l, 30)
+    nl: int = l ^ shr64_lo(h, l, 30)
+    h = mul64_hi(nh, nl, 0xBF58476D, 0x1CE4E5B9)
+    l = mul64_lo(nh, nl, 0xBF58476D, 0x1CE4E5B9)
+    # z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    nh = h ^ shr64_hi(h, l, 27)
+    nl = l ^ shr64_lo(h, l, 27)
+    h = mul64_hi(nh, nl, 0x94D049BB, 0x133111EB)
+    l = mul64_lo(nh, nl, 0x94D049BB, 0x133111EB)
+    r.oh = h ^ shr64_hi(h, l, 31)
+    r.ol = l ^ shr64_lo(h, l, 31)
+
+
+def _splitmix_next32(r: Rng) -> int:
+    _splitmix_step(r)
+    h: int = r.s[1]
+    l: int = r.s[0]
+    nh: int = h ^ shr64_hi(h, l, 33)
+    nl: int = l ^ shr64_lo(h, l, 33)
+    h = mul64_hi(nh, nl, 0x62A9D9ED, 0x799705F5)
+    l = mul64_lo(nh, nl, 0x62A9D9ED, 0x799705F5)
+    nh = h ^ shr64_hi(h, l, 28)
+    nl = l ^ shr64_lo(h, l, 28)
+    h = mul64_hi(nh, nl, 0xCB24D0A5, 0xC88C35B3)
+    return h
+
+
+# ---------------------------------------------------------------- xoshiro
+
+def _xo256_update(r: Rng) -> None:
+    s: list[int] = r.s
+    # t = s1 << 17
+    th: int = shl64_hi(s[3], s[2], 17)
+    tl: int = shl64_lo(s[3], s[2], 17)
+    # s2 ^= s0; s3 ^= s1; s1 ^= s2; s0 ^= s3; s2 ^= t; s3 = rotl(s3, 45)
+    s[4] = s[4] ^ s[0]
+    s[5] = s[5] ^ s[1]
+    s[6] = s[6] ^ s[2]
+    s[7] = s[7] ^ s[3]
+    s[2] = s[2] ^ s[4]
+    s[3] = s[3] ^ s[5]
+    s[0] = s[0] ^ s[6]
+    s[1] = s[1] ^ s[7]
+    s[4] = s[4] ^ tl
+    s[5] = s[5] ^ th
+    nh: int = rotl64_hi(s[7], s[6], 45)
+    nl: int = rotl64_lo(s[7], s[6], 45)
+    s[7] = nh
+    s[6] = nl
+
+
+def _xo256pp_next(r: Rng) -> None:
+    s: list[int] = r.s
+    # s layout: s0 = (s[1]:s[0]), s1 = (s[3]:s[2]), s2 = (s[5]:s[4]), s3 = (s[7]:s[6])
+    l: int = s[0] + s[6]
+    h: int = (s[1] + s[7] + (l >> 32)) & 4294967295
+    l = l & 4294967295
+    nh: int = rotl64_hi(h, l, 23)
+    nl: int = rotl64_lo(h, l, 23)
+    l = nl + s[0]
+    r.oh = (nh + s[1] + (l >> 32)) & 4294967295
+    r.ol = l & 4294967295
+    _xo256_update(r)
+
+
+def _xo256ss_next(r: Rng) -> None:
+    s: list[int] = r.s
+    # rotl(s1 * 5, 7) * 9
+    h: int = mul64_hi(s[3], s[2], 0, 5)
+    l: int = mul64_lo(s[3], s[2], 0, 5)
+    nh: int = rotl64_hi(h, l, 7)
+    nl: int = rotl64_lo(h, l, 7)
+    r.oh = mul64_hi(nh, nl, 0, 9)
+    r.ol = mul64_lo(nh, nl, 0, 9)
+    _xo256_update(r)
+
+
+def _xo128_next(r: Rng) -> int:
+    s: list[int] = r.s
+    res: int = (rotl32((s[0] + s[3]) & 4294967295, 7) + s[0]) & 4294967295
+    t: int = (s[1] << 9) & 4294967295
+    s[2] = s[2] ^ s[0]
+    s[3] = s[3] ^ s[1]
+    s[1] = s[1] ^ s[2]
+    s[0] = s[0] ^ s[3]
+    s[2] = s[2] ^ t
+    s[3] = rotl32(s[3], 11)
+    return res
+
+
+# ---------------------------------------------------------------- PCG
+
+def _lcg128(s: list[int], so: int, m: list[int], inc: list[int], io: int) -> None:
+    """s[so..so+3] = s * m + inc[io..io+3] modulo 2**128 (32-bit limbs, least significant first)."""
+    a0: int = s[so]
+    a1: int = s[so + 1]
+    a2: int = s[so + 2]
+    a3: int = s[so + 3]
+    b0: int = m[0]
+    b1: int = m[1]
+    b2: int = m[2]
+    b3: int = m[3]
+    c0: int = mullo32(a0, b0)
+    c1: int = mulhi32(a0, b0) + mullo32(a0, b1) + mullo32(a1, b0)
+    c2: int = mulhi32(a0, b1) + mulhi32(a1, b0) + mullo32(a0, b2) + mullo32(a1, b1) + mullo32(a2, b0)
+    c3: int = mulhi32(a0, b2) + mulhi32(a1, b1) + mulhi32(a2, b0) + mullo32(a0, b3) + mullo32(a1, b2) + mullo32(a2, b1) + mullo32(a3, b0)
+    c0 += inc[io]
+    c1 += inc[io + 1] + (c0 >> 32)
+    c2 += inc[io + 2] + (c1 >> 32)
+    c3 += inc[io + 3] + (c2 >> 32)
+    s[so] = c0 & 4294967295
+    s[so + 1] = c1 & 4294967295
+    s[so + 2] = c2 & 4294967295
+    s[so + 3] = c3 & 4294967295
+
+
+def _add128(s: list[int], so: int, t: list[int], to: int) -> None:
+    c: int = s[so] + t[to]
+    s[so] = c & 4294967295
+    c = s[so + 1] + t[to + 1] + (c >> 32)
+    s[so + 1] = c & 4294967295
+    c = s[so + 2] + t[to + 2] + (c >> 32)
+    s[so + 2] = c & 4294967295
+    c = s[so + 3] + t[to + 3] + (c >> 32)
+    s[so + 3] = c & 4294967295
+
+
+def _pcg32_step(r: Rng) -> None:
+    sl: int = r.s[0]
+    sh: int = r.s[1]
+    l: int = mullo32(sl, 0x4C957F2D) + r.s[2]
+    h: int = mulhi32(sl, 0x4C957F2D) + mullo32(sl, 0x5851F42D) + mullo32(sh, 0x4C957F2D) + r.s[3] + (l >> 32)
+    r.s[0] = l & 4294967295
+    r.s[1] = h & 4294967295
+
+
+def _pcg32_next(r: Rng) -> int:
+    sl: int = r.s[0]
+    sh: int = r.s[1]
+    _pcg32_step(r)
+    rot: int = sh >> 27
+    # xsh = (((state >> 18) ^ state) >> 27) as u32
+    th: int = sh ^ (sh >> 18)
+    tl: int = sl ^ shr64_lo(sh, sl, 18)
+    xsh: int = ((th << 5) & 4294967295) | (tl >> 27)
+    return rotr32(xsh, rot)
+
+
+def _xsl_rr(r: Rng) -> None:
+    # output of a 128-bit state held in s[0..3]: xor of the halves rotated right by the top 6 bits
+    h: int = r.s[3] ^ r.s[1]
+    l: int = r.s[2] ^ r.s[0]
+    rot: int = r.s[3] >> 26
+    r.oh = rotr64_hi(h, l, rot)
+    r.ol = rotr64_lo(h, l, rot)
+
+
+def _pcg64_next(r: Rng) -> None:
+    _lcg128(r.s, 0, _MUL128, r.s, 4)
+    _xsl_rr(r)
+
+
+def _pcg64mcg_next(r: Rng) -> None:
+    _lcg128(r.s, 0, _MUL128, _ZERO128, 0)
+    _xsl_rr(r)
+
+
+def _pcg64cm_next(r: Rng) -> None:
+    # state (before the step): hi word = (s[3]:s[2]), lo word = (s[1]:s[0])
+    hh: int = r.s[3]
+    hl: int = r.s[2]
+    lh: int = r.s[1]
+    ll: int = r.s[0] | 1
+    # hi ^= hi >> 32
+    hl = hl ^ hh
+    # hi *= 0xDA942042E4DD58B5
+    nh: int = mul64_hi(hh, hl, 0xDA942042, 0xE4DD58B5)
+    nl: int = mul64_lo(hh, hl, 0xDA942042, 0xE4DD58B5)
+    # hi ^= hi >> 48
+    nl = nl ^ (nh >> 16)
+    # hi *= lo
+    r.oh = mul64_hi(nh, nl, lh, ll)
+    r.ol = mul64_lo(nh, nl, lh, ll)
+    _lcg128(r.s, 0, _MULCM, r.s, 4)
+
+
+def _gopcg_next(r: Rng) -> None:
+    # state = state * MUL + INC with the same 128-bit multiplier as rand_pcg; output DXSM of the new state
+    _lcg128(r.s, 0, _MUL128, _GO_INC, 0)
+    hh: int = r.s[3]
+    hl: int = r.s[2]
+    lh: int = r.s[1]
+    ll: int = r.s[0] | 1
+    hl = hl ^ hh
+    nh: int = mul64_hi(hh, hl, 0xDA942042, 0xE4DD58B5)
+    nl: int = mul64_lo(hh, hl, 0xDA942042, 0xE4DD58B5)
+    nl = nl ^ (nh >> 16)
+    r.oh = mul64_hi(nh, nl, lh, ll)
+    r.ol = mul64_lo(nh, nl, lh, ll)
+
+
+# ---------------------------------------------------------------- ChaCha (rand_chacha) and Go ChaCha8
+
+def _chacha_block(key: list[int], c0: int, c1: int, n0: int, n1: int, rounds: int, out: list[int]) -> None:
+    x0: int = 0x61707865
+    x1: int = 0x3320646E
+    x2: int = 0x79622D32
+    x3: int = 0x6B206574
+    x4: int = key[0]
+    x5: int = key[1]
+    x6: int = key[2]
+    x7: int = key[3]
+    x8: int = key[4]
+    x9: int = key[5]
+    x10: int = key[6]
+    x11: int = key[7]
+    x12: int = c0
+    x13: int = c1
+    x14: int = n0
+    x15: int = n1
+    for dr in range(rounds // 2):
+        # column round
+        x0 = (x0 + x4) & 4294967295
+        x12 = rotl32(x12 ^ x0, 16)
+        x8 = (x8 + x12) & 4294967295
+        x4 = rotl32(x4 ^ x8, 12)
+        x0 = (x0 + x4) & 4294967295
+        x12 = rotl32(x12 ^ x0, 8)
+        x8 = (x8 + x12) & 4294967295
+        x4 = rotl32(x4 ^ x8, 7)
+        x1 = (x1 + x5) & 4294967295
+        x13 = rotl32(x13 ^ x1, 16)
+        x9 = (x9 + x13) & 4294967295
+        x5 = rotl32(x5 ^ x9, 12)
+        x1 = (x1 + x5) & 4294967295
+        x13 = rotl32(x13 ^ x1, 8)
+        x9 = (x9 + x13) & 4294967295
+        x5 = rotl32(x5 ^ x9, 7)
+        x2 = (x2 + x6) & 4294967295
+        x14 = rotl32(x14 ^ x2, 16)
+        x10 = (x10 + x14) & 4294967295
+        x6 = rotl32(x6 ^ x10, 12)
+        x2 = (x2 + x6) & 4294967295
+        x14 = rotl32(x14 ^ x2, 8)
+        x10 = (x10 + x14) & 4294967295
+        x6 = rotl32(x6 ^ x10, 7)
+        x3 = (x3 + x7) & 4294967295
+        x15 = rotl32(x15 ^ x3, 16)
+        x11 = (x11 + x15) & 4294967295
+        x7 = rotl32(x7 ^ x11, 12)
+        x3 = (x3 + x7) & 4294967295
+        x15 = rotl32(x15 ^ x3, 8)
+        x11 = (x11 + x15) & 4294967295
+        x7 = rotl32(x7 ^ x11, 7)
+        # diagonal round
+        x0 = (x0 + x5) & 4294967295
+        x15 = rotl32(x15 ^ x0, 16)
+        x10 = (x10 + x15) & 4294967295
+        x5 = rotl32(x5 ^ x10, 12)
+        x0 = (x0 + x5) & 4294967295
+        x15 = rotl32(x15 ^ x0, 8)
+        x10 = (x10 + x15) & 4294967295
+        x5 = rotl32(x5 ^ x10, 7)
+        x1 = (x1 + x6) & 4294967295
+        x12 = rotl32(x12 ^ x1, 16)
+        x11 = (x11 + x12) & 4294967295
+        x6 = rotl32(x6 ^ x11, 12)
+        x1 = (x1 + x6) & 4294967295
+        x12 = rotl32(x12 ^ x1, 8)
+        x11 = (x11 + x12) & 4294967295
+        x6 = rotl32(x6 ^ x11, 7)
+        x2 = (x2 + x7) & 4294967295
+        x13 = rotl32(x13 ^ x2, 16)
+        x8 = (x8 + x13) & 4294967295
+        x7 = rotl32(x7 ^ x8, 12)
+        x2 = (x2 + x7) & 4294967295
+        x13 = rotl32(x13 ^ x2, 8)
+        x8 = (x8 + x13) & 4294967295
+        x7 = rotl32(x7 ^ x8, 7)
+        x3 = (x3 + x4) & 4294967295
+        x14 = rotl32(x14 ^ x3, 16)
+        x9 = (x9 + x14) & 4294967295
+        x4 = rotl32(x4 ^ x9, 12)
+        x3 = (x3 + x4) & 4294967295
+        x14 = rotl32(x14 ^ x3, 8)
+        x9 = (x9 + x14) & 4294967295
+        x4 = rotl32(x4 ^ x9, 7)
+    out[0] = (x0 + 0x61707865) & 4294967295
+    out[1] = (x1 + 0x3320646E) & 4294967295
+    out[2] = (x2 + 0x79622D32) & 4294967295
+    out[3] = (x3 + 0x6B206574) & 4294967295
+    out[4] = (x4 + key[0]) & 4294967295
+    out[5] = (x5 + key[1]) & 4294967295
+    out[6] = (x6 + key[2]) & 4294967295
+    out[7] = (x7 + key[3]) & 4294967295
+    out[8] = (x8 + key[4]) & 4294967295
+    out[9] = (x9 + key[5]) & 4294967295
+    out[10] = (x10 + key[6]) & 4294967295
+    out[11] = (x11 + key[7]) & 4294967295
+    out[12] = (x12 + c0) & 4294967295
+    out[13] = (x13 + c1) & 4294967295
+    out[14] = (x14 + n0) & 4294967295
+    out[15] = (x15 + n1) & 4294967295
+
+
+def _chacha_refill(r: Rng) -> None:
+    s: list[int] = r.s
+    _chacha_block(s, s[8], s[9], s[10], s[11], r.rounds, r.buf)
+    s[8] += 1
+    if s[8] > 4294967295:
+        s[8] = 0
+        s[9] = (s[9] + 1) & 4294967295
+    r.bi = 0
+
+
+def _chacha_word(r: Rng) -> int:
+    if r.bi >= 16:
+        _chacha_refill(r)
+    w: int = r.buf[r.bi]
+    r.bi += 1
+    return w
+
+
+def _go_block(seed: list[int], counter: int, buf: list[int]) -> None:
+    """Go internal/chacha8rand `block_generic`: four ChaCha8 blocks side by side.
+
+    `buf[w * 4 + lane]` is word `w` of block `counter + lane`. The constants and the counter
+    words are not added back; the key words are.
+    """
+    for lane in range(4):
+        x0: int = 0x61707865
+        x1: int = 0x3320646E
+        x2: int = 0x79622D32
+        x3: int = 0x6B206574
+        x4: int = seed[0]
+        x5: int = seed[1]
+        x6: int = seed[2]
+        x7: int = seed[3]
+        x8: int = seed[4]
+        x9: int = seed[5]
+        x10: int = seed[6]
+        x11: int = seed[7]
+        x12: int = counter + lane
+        x13: int = 0
+        x14: int = 0
+        x15: int = 0
+        for dr in range(4):
+            x0 = (x0 + x4) & 4294967295
+            x12 = rotl32(x12 ^ x0, 16)
+            x8 = (x8 + x12) & 4294967295
+            x4 = rotl32(x4 ^ x8, 12)
+            x0 = (x0 + x4) & 4294967295
+            x12 = rotl32(x12 ^ x0, 8)
+            x8 = (x8 + x12) & 4294967295
+            x4 = rotl32(x4 ^ x8, 7)
+            x1 = (x1 + x5) & 4294967295
+            x13 = rotl32(x13 ^ x1, 16)
+            x9 = (x9 + x13) & 4294967295
+            x5 = rotl32(x5 ^ x9, 12)
+            x1 = (x1 + x5) & 4294967295
+            x13 = rotl32(x13 ^ x1, 8)
+            x9 = (x9 + x13) & 4294967295
+            x5 = rotl32(x5 ^ x9, 7)
+            x2 = (x2 + x6) & 4294967295
+            x14 = rotl32(x14 ^ x2, 16)
+            x10 = (x10 + x14) & 4294967295
+            x6 = rotl32(x6 ^ x10, 12)
+            x2 = (x2 + x6) & 4294967295
+            x14 = rotl32(x14 ^ x2, 8)
+            x10 = (x10 + x14) & 4294967295
+            x6 = rotl32(x6 ^ x10, 7)
+            x3 = (x3 + x7) & 4294967295
+            x15 = rotl32(x15 ^ x3, 16)
+            x11 = (x11 + x15) & 4294967295
+            x7 = rotl32(x7 ^ x11, 12)
+            x3 = (x3 + x7) & 4294967295
+            x15 = rotl32(x15 ^ x3, 8)
+            x11 = (x11 + x15) & 4294967295
+            x7 = rotl32(x7 ^ x11, 7)
+            x0 = (x0 + x5) & 4294967295
+            x15 = rotl32(x15 ^ x0, 16)
+            x10 = (x10 + x15) & 4294967295
+            x5 = rotl32(x5 ^ x10, 12)
+            x0 = (x0 + x5) & 4294967295
+            x15 = rotl32(x15 ^ x0, 8)
+            x10 = (x10 + x15) & 4294967295
+            x5 = rotl32(x5 ^ x10, 7)
+            x1 = (x1 + x6) & 4294967295
+            x12 = rotl32(x12 ^ x1, 16)
+            x11 = (x11 + x12) & 4294967295
+            x6 = rotl32(x6 ^ x11, 12)
+            x1 = (x1 + x6) & 4294967295
+            x12 = rotl32(x12 ^ x1, 8)
+            x11 = (x11 + x12) & 4294967295
+            x6 = rotl32(x6 ^ x11, 7)
+            x2 = (x2 + x7) & 4294967295
+            x13 = rotl32(x13 ^ x2, 16)
+            x8 = (x8 + x13) & 4294967295
+            x7 = rotl32(x7 ^ x8, 12)
+            x2 = (x2 + x7) & 4294967295
+            x13 = rotl32(x13 ^ x2, 8)
+            x8 = (x8 + x13) & 4294967295
+            x7 = rotl32(x7 ^ x8, 7)
+            x3 = (x3 + x4) & 4294967295
+            x14 = rotl32(x14 ^ x3, 16)
+            x9 = (x9 + x14) & 4294967295
+            x4 = rotl32(x4 ^ x9, 12)
+            x3 = (x3 + x4) & 4294967295
+            x14 = rotl32(x14 ^ x3, 8)
+            x9 = (x9 + x14) & 4294967295
+            x4 = rotl32(x4 ^ x9, 7)
+        buf[0 + lane] = x0
+        buf[4 + lane] = x1
+        buf[8 + lane] = x2
+        buf[12 + lane] = x3
+        buf[16 + lane] = (x4 + seed[0]) & 4294967295
+        buf[20 + lane] = (x5 + seed[1]) & 4294967295
+        buf[24 + lane] = (x6 + seed[2]) & 4294967295
+        buf[28 + lane] = (x7 + seed[3]) & 4294967295
+        buf[32 + lane] = (x8 + seed[4]) & 4294967295
+        buf[36 + lane] = (x9 + seed[5]) & 4294967295
+        buf[40 + lane] = (x10 + seed[6]) & 4294967295
+        buf[44 + lane] = (x11 + seed[7]) & 4294967295
+        buf[48 + lane] = x12
+        buf[52 + lane] = x13
+        buf[56 + lane] = x14
+        buf[60 + lane] = x15
+
+
+def _gochacha_refill(r: Rng) -> None:
+    r.c += 4
+    if r.c == 16:
+        for j in range(8):
+            r.s[j] = r.buf[56 + j]
+        r.c = 0
+    _go_block(r.s, r.c, r.buf)
+    r.bi = 0
+    r.bn = 32
+    if r.c == 12:
+        r.bn = 28
+
+
+def _gochacha_next(r: Rng) -> None:
+    if r.bi >= r.bn:
+        _gochacha_refill(r)
+    r.ol = r.buf[2 * r.bi]
+    r.oh = r.buf[2 * r.bi + 1]
+    r.bi += 1
+
+
+def _go_read(r: Rng, count: int) -> list[int]:
+    """Go `ChaCha8.Read`: whole words, the unread tail of the last word is kept for the next call."""
+    out: list[int] = []
+    while len(out) < count and r.rlen > 0:
+        out.append(r.rbuf[8 - r.rlen])
+        r.rlen -= 1
+    while count - len(out) >= 8:
+        _gochacha_next(r)
+        for j in range(8):
+            if j < 4:
+                out.append((r.ol >> (8 * j)) & 255)
+            else:
+                out.append((r.oh >> (8 * (j - 4))) & 255)
+    if len(out) < count:
+        _gochacha_next(r)
+        r.rbuf = []
+        for j in range(8):
+            if j < 4:
+                r.rbuf.append((r.ol >> (8 * j)) & 255)
+            else:
+                r.rbuf.append((r.oh >> (8 * (j - 4))) & 255)
+        need: int = count - len(out)
+        for j in range(need):
+            out.append(r.rbuf[j])
+        r.rlen = 8 - need
+    return out
+
+
+# ---------------------------------------------------------------- seeding
+
+def _le32(b: list[int], i: int) -> int:
+    return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+
+
+def _is_zero(b: list[int]) -> bool:
+    for x in b:
+        if x != 0:
+            return False
+    return True
+
+
+_ZERO_FALLBACK: list[int] = [
+    0xAF, 0xCD, 0x1D, 0x7B, 0x39, 0xA8, 0x20, 0xE2, 0xF4, 0x65, 0xB9, 0xA1, 0x6A, 0x9E, 0x78, 0x6E,
+    0x4F, 0x45, 0x09, 0x80, 0x18, 0x5D, 0xC4, 0x06, 0xEC, 0x81, 0x4C, 0x72, 0xA8, 0xB8, 0x8B, 0xF8,
+]
+
+
+def seed_bytes_from_u64(seed: int, count: int) -> list[int]:
+    """rand_core `SeedableRng::seed_from_u64` byte expansion (a PCG32 stream, four bytes per step)."""
+    out: list[int] = []
+    sl: int = seed & 4294967295
+    sh: int = (seed >> 32) & 4294967295
+    while len(out) < count:
+        # state = state * 0x5851F42D4C957F2D + 0xA17654E46FBE17F3
+        l: int = mullo32(sl, 0x4C957F2D) + 0x6FBE17F3
+        h: int = mulhi32(sl, 0x4C957F2D) + mullo32(sl, 0x5851F42D) + mullo32(sh, 0x4C957F2D) + 0xA17654E4 + (l >> 32)
+        sl = l & 4294967295
+        sh = h & 4294967295
+        rot: int = sh >> 27
+        th: int = sh ^ (sh >> 18)
+        tl: int = sl ^ shr64_lo(sh, sl, 18)
+        x: int = rotr32(((th << 5) & 4294967295) | (tl >> 27), rot)
+        for j in range(4):
+            if len(out) < count:
+                out.append((x >> (8 * j)) & 255)
+    return out
+
+
+def splitmix_seed_bytes(seed: int, count: int) -> list[int]:
+    """rand_xoshiro seeding: the first outputs of SplitMix64 started at `seed`, little endian."""
+    g: Rng = splitmix64(seed)
+    return g.fill_bytes(count)
+
+
+def splitmix64(seed: int) -> Rng:
+    """rand_xoshiro `SplitMix64::seed_from_u64` (the state is the seed itself)."""
+    r: Rng = Rng(1)
+    r.s = [seed & 4294967295, (seed >> 32) & 4294967295]
+    return r
+
+
+def pcg32_new(state: int, stream: int) -> Rng:
+    """rand_pcg `Lcg64Xsh32::new(state, stream)` (the standard `pcg32`)."""
+    r: Rng = Rng(2)
+    # increment = (stream << 1) | 1 over 64 bits
+    sl: int = stream & 4294967295
+    sh: int = (stream >> 32) & 4294967295
+    il: int = ((sl << 1) & 4294967295) | 1
+    ih: int = ((sh << 1) & 4294967295) | (sl >> 31)
+    r.s = [state & 4294967295, (state >> 32) & 4294967295, il, ih]
+    _pcg32_start(r)
+    return r
+
+
+def _pcg32_start(r: Rng) -> None:
+    l: int = r.s[0] + r.s[2]
+    r.s[0] = l & 4294967295
+    r.s[1] = (r.s[1] + r.s[3] + (l >> 32)) & 4294967295
+    _pcg32_step(r)
+
+
+def pcg32_from_seed(seed: list[int]) -> Rng:
+    """rand_pcg `Lcg64Xsh32::from_seed` with a 16 byte seed: state, then the increment (low bit forced on)."""
+    r: Rng = Rng(2)
+    r.s = [_le32(seed, 0), _le32(seed, 4), _le32(seed, 8) | 1, _le32(seed, 12)]
+    _pcg32_start(r)
+    return r
+
+
+def pcg32(seed: int) -> Rng:
+    """rand_pcg `Lcg64Xsh32::seed_from_u64`."""
+    return pcg32_from_seed(seed_bytes_from_u64(seed, 16))
+
+
+def _lcg128_start(r: Rng, kind: int) -> None:
+    _add128(r.s, 0, r.s, 4)
+    if kind == 5:
+        _lcg128(r.s, 0, _MULCM, r.s, 4)
+    else:
+        _lcg128(r.s, 0, _MUL128, r.s, 4)
+
+
+def _inc_from_stream(sh: int, sl: int) -> list[int]:
+    # (stream << 1) | 1 for a 128-bit stream given as two 64-bit patterns (high, low)
+    a0: int = sl & 4294967295
+    a1: int = (sl >> 32) & 4294967295
+    a2: int = sh & 4294967295
+    a3: int = (sh >> 32) & 4294967295
+    return [((a0 << 1) & 4294967295) | 1, ((a1 << 1) & 4294967295) | (a0 >> 31), ((a2 << 1) & 4294967295) | (a1 >> 31), ((a3 << 1) & 4294967295) | (a2 >> 31)]
+
+
+def _new128(kind: int, state_hi: int, state_lo: int, stream_hi: int, stream_lo: int) -> Rng:
+    r: Rng = Rng(kind)
+    st: list[int] = [state_lo & 4294967295, (state_lo >> 32) & 4294967295, state_hi & 4294967295, (state_hi >> 32) & 4294967295]
+    r.s = st + _inc_from_stream(stream_hi, stream_lo)
+    _lcg128_start(r, kind)
+    return r
+
+
+def pcg64_new(state_hi: int, state_lo: int, stream_hi: int, stream_lo: int) -> Rng:
+    """rand_pcg `Lcg128Xsl64::new(state, stream)` (`pcg64`); each u128 is given as (high, low) 64-bit patterns."""
+    return _new128(3, state_hi, state_lo, stream_hi, stream_lo)
+
+
+def pcg64cm_new(state_hi: int, state_lo: int, stream_hi: int, stream_lo: int) -> Rng:
+    """rand_pcg `Lcg128CmDxsm64::new(state, stream)`."""
+    return _new128(5, state_hi, state_lo, stream_hi, stream_lo)
+
+
+def pcg64mcg_new(state_hi: int, state_lo: int) -> Rng:
+    """rand_pcg `Mcg128Xsl64::new(state)` (the state's low bit is forced on)."""
+    r: Rng = Rng(4)
+    r.s = [(state_lo & 4294967295) | 1, (state_lo >> 32) & 4294967295, state_hi & 4294967295, (state_hi >> 32) & 4294967295]
+    return r
+
+
+def _from_seed128(kind: int, seed: list[int]) -> Rng:
+    r: Rng = Rng(kind)
+    r.s = [_le32(seed, 0), _le32(seed, 4), _le32(seed, 8), _le32(seed, 12), _le32(seed, 16) | 1, _le32(seed, 20), _le32(seed, 24), _le32(seed, 28)]
+    _lcg128_start(r, kind)
+    return r
+
+
+def pcg64_from_seed(seed: list[int]) -> Rng:
+    """rand_pcg `Lcg128Xsl64::from_seed` (32 bytes: state, then increment)."""
+    return _from_seed128(3, seed)
+
+
+def pcg64cm_from_seed(seed: list[int]) -> Rng:
+    """rand_pcg `Lcg128CmDxsm64::from_seed` (32 bytes: state, then increment)."""
+    return _from_seed128(5, seed)
+
+
+def pcg64mcg_from_seed(seed: list[int]) -> Rng:
+    """rand_pcg `Mcg128Xsl64::from_seed` (16 bytes)."""
+    r: Rng = Rng(4)
+    r.s = [_le32(seed, 0) | 1, _le32(seed, 4), _le32(seed, 8), _le32(seed, 12)]
+    return r
+
+
+def pcg64(seed: int) -> Rng:
+    """rand_pcg `Lcg128Xsl64::seed_from_u64`."""
+    return pcg64_from_seed(seed_bytes_from_u64(seed, 32))
+
+
+def pcg64cm(seed: int) -> Rng:
+    """rand_pcg `Lcg128CmDxsm64::seed_from_u64`."""
+    return pcg64cm_from_seed(seed_bytes_from_u64(seed, 32))
+
+
+def pcg64mcg(seed: int) -> Rng:
+    """rand_pcg `Mcg128Xsl64::seed_from_u64`."""
+    return pcg64mcg_from_seed(seed_bytes_from_u64(seed, 16))
+
+
+def xoshiro256pp_from_seed(seed: list[int]) -> Rng:
+    """rand_xoshiro `Xoshiro256PlusPlus::from_seed` (32 bytes; all zero uses the crate's fallback seed)."""
+    r: Rng = Rng(6)
+    sd: list[int] = seed
+    if _is_zero(seed):
+        sd = _ZERO_FALLBACK
+    r.s = [_le32(sd, 0), _le32(sd, 4), _le32(sd, 8), _le32(sd, 12), _le32(sd, 16), _le32(sd, 20), _le32(sd, 24), _le32(sd, 28)]
+    return r
+
+
+def xoshiro256ss_from_seed(seed: list[int]) -> Rng:
+    """rand_xoshiro `Xoshiro256StarStar::from_seed` (32 bytes; all zero uses the crate's fallback seed)."""
+    r: Rng = xoshiro256pp_from_seed(seed)
+    r.kind = 7
+    return r
+
+
+def xoshiro128pp_from_seed(seed: list[int]) -> Rng:
+    """rand_xoshiro `Xoshiro128PlusPlus::from_seed` (16 bytes; all zero uses the crate's fallback seed)."""
+    r: Rng = Rng(8)
+    sd: list[int] = seed
+    if _is_zero(seed):
+        sd = _ZERO_FALLBACK
+    r.s = [_le32(sd, 0), _le32(sd, 4), _le32(sd, 8), _le32(sd, 12)]
+    return r
+
+
+def xoshiro256pp(seed: int) -> Rng:
+    """rand_xoshiro `Xoshiro256PlusPlus::seed_from_u64` (SplitMix64 expansion); also rand's `SmallRng`."""
+    return xoshiro256pp_from_seed(splitmix_seed_bytes(seed, 32))
+
+
+def xoshiro256ss(seed: int) -> Rng:
+    """rand_xoshiro `Xoshiro256StarStar::seed_from_u64`."""
+    return xoshiro256ss_from_seed(splitmix_seed_bytes(seed, 32))
+
+
+def xoshiro128pp(seed: int) -> Rng:
+    """rand_xoshiro `Xoshiro128PlusPlus::seed_from_u64`."""
+    return xoshiro128pp_from_seed(splitmix_seed_bytes(seed, 16))
+
+
+def small_rng(seed: int) -> Rng:
+    """rand `SmallRng::seed_from_u64` on a 64-bit target (Xoshiro256++)."""
+    return xoshiro256pp(seed)
+
+
+def small_rng_from_seed(seed: list[int]) -> Rng:
+    """rand `SmallRng::from_seed`: like xoshiro256pp_from_seed, but an all-zero seed means `seed_from_u64(0)`."""
+    if _is_zero(seed):
+        return xoshiro256pp(0)
+    return xoshiro256pp_from_seed(seed)
+
+
+def chacha_from_seed(seed: list[int], rounds: int) -> Rng:
+    """rand_chacha `ChaCha{8,12,20}Rng::from_seed` (32 byte key, stream 0, position 0)."""
+    r: Rng = Rng(9)
+    r.rounds = rounds
+    r.s = [_le32(seed, 0), _le32(seed, 4), _le32(seed, 8), _le32(seed, 12), _le32(seed, 16), _le32(seed, 20), _le32(seed, 24), _le32(seed, 28), 0, 0, 0, 0]
+    r.buf = [0] * 16
+    r.bi = 16
+    return r
+
+
+def chacha8_from_seed(seed: list[int]) -> Rng:
+    """rand_chacha `ChaCha8Rng::from_seed`."""
+    return chacha_from_seed(seed, 8)
+
+
+def chacha12_from_seed(seed: list[int]) -> Rng:
+    """rand_chacha `ChaCha12Rng::from_seed`; also rand's `StdRng::from_seed`."""
+    return chacha_from_seed(seed, 12)
+
+
+def chacha20_from_seed(seed: list[int]) -> Rng:
+    """rand_chacha `ChaCha20Rng::from_seed` (`ChaChaRng`)."""
+    return chacha_from_seed(seed, 20)
+
+
+def chacha8(seed: int) -> Rng:
+    """rand_chacha `ChaCha8Rng::seed_from_u64`."""
+    return chacha_from_seed(seed_bytes_from_u64(seed, 32), 8)
+
+
+def chacha12(seed: int) -> Rng:
+    """rand_chacha `ChaCha12Rng::seed_from_u64`."""
+    return chacha_from_seed(seed_bytes_from_u64(seed, 32), 12)
+
+
+def chacha20(seed: int) -> Rng:
+    """rand_chacha `ChaCha20Rng::seed_from_u64`."""
+    return chacha_from_seed(seed_bytes_from_u64(seed, 32), 20)
+
+
+def std_rng(seed: int) -> Rng:
+    """rand `StdRng::seed_from_u64` (ChaCha12)."""
+    return chacha12(seed)
+
+
+def std_rng_from_seed(seed: list[int]) -> Rng:
+    """rand `StdRng::from_seed` (ChaCha12)."""
+    return chacha12_from_seed(seed)
+
+
+def chacha_set_stream(r: Rng, stream: int) -> None:
+    """rand_chacha `set_stream`: the 64-bit stream id (nonce); keeps the word position."""
+    pos: int = chacha_word_pos(r)
+    r.s[10] = stream & 4294967295
+    r.s[11] = (stream >> 32) & 4294967295
+    chacha_set_word_pos(r, pos)
+
+
+def chacha_word_pos(r: Rng) -> int:
+    """rand_chacha `get_word_pos` (the position in 32-bit words; below 2**62)."""
+    blocks: int = r.s[9] * 4294967296 + r.s[8]
+    if r.bi >= 16:
+        return blocks * 16
+    return (blocks - 1) * 16 + r.bi
+
+
+def chacha_set_word_pos(r: Rng, pos: int) -> None:
+    """rand_chacha `set_word_pos` (non-negative `pos` below 2**62)."""
+    block: int = pos // 16
+    r.s[8] = block & 4294967295
+    r.s[9] = (block >> 32) & 4294967295
+    r.bi = 16
+    skip: int = pos % 16
+    if skip != 0:
+        _chacha_refill(r)
+        r.bi = skip
+
+
+def pcg_advance(r: Rng, delta_hi: int, delta_lo: int) -> None:
+    """rand_pcg `advance(delta)`: jump the LCG by a 128-bit `delta` given as (high, low) patterns.
+
+    Works for `pcg32`, `pcg64`, `pcg64cm` and `pcg64mcg` (for the 64-bit pcg32 the result is
+    reduced to 64 bits, which is exactly rand_pcg's arithmetic).
+    """
+    k: int = r.kind
+    mult: list[int] = _MUL128
+    if k == 5:
+        mult = _MULCM
+    if k == 2:
+        mult = [0x4C957F2D, 0x5851F42D, 0, 0]
+    acc_mult: list[int] = [1, 0, 0, 0]
+    acc_plus: list[int] = [0, 0, 0, 0]
+    cur_mult: list[int] = mult.copy()
+    cur_plus: list[int] = [0, 0, 0, 0]
+    if k == 4:
+        cur_plus = [0, 0, 0, 0]
+    elif k == 2:
+        cur_plus = [r.s[2], r.s[3], 0, 0]
+    else:
+        cur_plus = [r.s[4], r.s[5], r.s[6], r.s[7]]
+    d: list[int] = [delta_lo & 4294967295, (delta_lo >> 32) & 4294967295, delta_hi & 4294967295, (delta_hi >> 32) & 4294967295]
+    for limb in range(4):
+        w: int = d[limb]
+        for bit in range(32):
+            if (w >> bit) & 1 == 1:
+                # acc_mult *= cur_mult; acc_plus = acc_plus * cur_mult + cur_plus
+                _lcg128(acc_mult, 0, cur_mult, _ZERO128, 0)
+                _lcg128(acc_plus, 0, cur_mult, cur_plus, 0)
+            # cur_plus = (cur_mult + 1) * cur_plus; cur_mult *= cur_mult
+            t: list[int] = cur_mult.copy()
+            _add128(t, 0, [1, 0, 0, 0], 0)
+            _lcg128(cur_plus, 0, t, _ZERO128, 0)
+            _lcg128(cur_mult, 0, cur_mult.copy(), _ZERO128, 0)
+    st: list[int] = [r.s[0], r.s[1], r.s[2], r.s[3]]
+    if k == 2:
+        st = [r.s[0], r.s[1], 0, 0]
+    _lcg128(st, 0, acc_mult, acc_plus, 0)
+    r.s[0] = st[0]
+    r.s[1] = st[1]
+    if k != 2:
+        r.s[2] = st[2]
+        r.s[3] = st[3]
+
+
+def xoshiro256_jump(r: Rng, long_jump: bool) -> None:
+    """rand_xoshiro `jump()` (2**128 steps) or `long_jump()` (2**192 steps) of Xoshiro256 variants."""
+    jump: list[int] = [0x180EC6D3, 0x3CFD0ABA, 0xD5A61266, 0xF0C9392C, 0xA9582618, 0xE03FC9AA, 0x39ABDC45, 0x29B1661C]
+    if long_jump:
+        jump = [0x76E15D3E, 0xFEFDCBBF, 0xC5004E44, 0x1C522FB3, 0x77710069, 0x854EE241, 0x39109BB0, 0x2ACBE635]
+    a0: int = 0
+    a1: int = 0
+    a2: int = 0
+    a3: int = 0
+    b0: int = 0
+    b1: int = 0
+    b2: int = 0
+    b3: int = 0
+    for w in range(4):
+        jh: int = jump[2 * w]
+        jl: int = jump[2 * w + 1]
+        for b in range(64):
+            bit: int = 0
+            if b < 32:
+                bit = (jl >> b) & 1
+            else:
+                bit = (jh >> (b - 32)) & 1
+            if bit == 1:
+                a0 = a0 ^ r.s[0]
+                a1 = a1 ^ r.s[1]
+                a2 = a2 ^ r.s[2]
+                a3 = a3 ^ r.s[3]
+                b0 = b0 ^ r.s[4]
+                b1 = b1 ^ r.s[5]
+                b2 = b2 ^ r.s[6]
+                b3 = b3 ^ r.s[7]
+            _gen64(r)
+    r.s[0] = a0
+    r.s[1] = a1
+    r.s[2] = a2
+    r.s[3] = a3
+    r.s[4] = b0
+    r.s[5] = b1
+    r.s[6] = b2
+    r.s[7] = b3
+
+
+def go_pcg(seed1: int, seed2: int) -> Rng:
+    """Go `rand.NewPCG(seed1, seed2)`: 128-bit state hi = seed1, lo = seed2 (64-bit patterns)."""
+    r: Rng = Rng(10)
+    r.s = [seed2 & 4294967295, (seed2 >> 32) & 4294967295, seed1 & 4294967295, (seed1 >> 32) & 4294967295]
+    return r
+
+
+def go_chacha8(seed: list[int]) -> Rng:
+    """Go `rand.NewChaCha8(seed)` with a 32 byte seed."""
+    r: Rng = Rng(11)
+    r.s = [_le32(seed, 0), _le32(seed, 4), _le32(seed, 8), _le32(seed, 12), _le32(seed, 16), _le32(seed, 20), _le32(seed, 24), _le32(seed, 28)]
+    r.buf = [0] * 64
+    _go_block(r.s, 0, r.buf)
+    r.c = 0
+    r.bi = 0
+    r.bn = 32
+    return r

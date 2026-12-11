@@ -1,0 +1,205 @@
+﻿"""64-bit arithmetic for Tigr, which has no wrapping integers.
+
+Tigr `int` is a signed 64-bit value and every overflow (including `<<`) traps, so unsigned
+64-bit generator arithmetic is done on two 32-bit halves held in plain ints (`hi`, `lo`, both in
+0 .. 4294967295). A whole 64-bit word that crosses the public API is a signed `int` holding the
+same 64 bits (two's complement), like Go's `int64(x)` of a `uint64`; `u64_text` prints it as the
+unsigned number and `u64_parse` reads one.
+"""
+
+M32: int = 4294967295
+TWO32: int = 4294967296
+
+
+def mulhi32(a: int, b: int) -> int:
+    """High 32 bits of the 64-bit product of two 32-bit values."""
+    p0: int = (a & 65535) * b
+    p1: int = (a >> 16) * b
+    lo: int = p0 + ((p1 & 65535) << 16)
+    return (p1 >> 16) + (lo >> 32)
+
+
+def mullo32(a: int, b: int) -> int:
+    """Low 32 bits of the product of two 32-bit values."""
+    return (((a & 65535) * b) + ((((a >> 16) * b) & 65535) << 16)) & 4294967295
+
+
+def rotl32(x: int, k: int) -> int:
+    """Rotate a 32-bit value left by 0 < k < 32."""
+    return ((x << k) & 4294967295) | (x >> (32 - k))
+
+
+def rotr32(x: int, k: int) -> int:
+    """Rotate a 32-bit value right by 0 <= k < 32."""
+    if k == 0:
+        return x
+    return (x >> k) | ((x << (32 - k)) & 4294967295)
+
+
+def rotl64_hi(h: int, l: int, k: int) -> int:
+    """High half of the 64-bit rotate left by 0 <= k < 64."""
+    if k >= 32:
+        t: int = h
+        h = l
+        l = t
+        k -= 32
+    if k == 0:
+        return h
+    return ((h << k) & 4294967295) | (l >> (32 - k))
+
+
+def rotl64_lo(h: int, l: int, k: int) -> int:
+    """Low half of the 64-bit rotate left by 0 <= k < 64."""
+    if k >= 32:
+        t: int = h
+        h = l
+        l = t
+        k -= 32
+    if k == 0:
+        return l
+    return ((l << k) & 4294967295) | (h >> (32 - k))
+
+
+def rotr64_hi(h: int, l: int, k: int) -> int:
+    """High half of the 64-bit rotate right by 0 <= k < 64."""
+    return rotl64_hi(h, l, (64 - k) & 63)
+
+
+def rotr64_lo(h: int, l: int, k: int) -> int:
+    """Low half of the 64-bit rotate right by 0 <= k < 64."""
+    return rotl64_lo(h, l, (64 - k) & 63)
+
+
+def shr64_hi(h: int, l: int, k: int) -> int:
+    """High half of the logical shift right by 0 <= k < 64."""
+    if k >= 32:
+        return 0
+    return h >> k
+
+
+def shr64_lo(h: int, l: int, k: int) -> int:
+    """Low half of the logical shift right by 0 <= k < 64."""
+    if k >= 32:
+        return h >> (k - 32)
+    if k == 0:
+        return l
+    return (l >> k) | ((h << (32 - k)) & 4294967295)
+
+
+def shl64_hi(h: int, l: int, k: int) -> int:
+    """High half of the shift left by 0 <= k < 64."""
+    if k >= 32:
+        return (l << (k - 32)) & 4294967295
+    if k == 0:
+        return h
+    return ((h << k) & 4294967295) | (l >> (32 - k))
+
+
+def shl64_lo(h: int, l: int, k: int) -> int:
+    """Low half of the shift left by 0 <= k < 64."""
+    if k >= 32:
+        return 0
+    return (l << k) & 4294967295
+
+
+def mul64_hi(ah: int, al: int, bh: int, bl: int) -> int:
+    """High half of the low 64 bits of the product (wrapping multiply)."""
+    return (mulhi32(al, bl) + mullo32(al, bh) + mullo32(ah, bl)) & 4294967295
+
+
+def mul64_lo(ah: int, al: int, bh: int, bl: int) -> int:
+    """Low half of the low 64 bits of the product (wrapping multiply)."""
+    return mullo32(al, bl)
+
+
+def pack64(h: int, l: int) -> int:
+    """The signed int with the bits h:l."""
+    if h >= 2147483648:
+        return (h - 4294967296) * 4294967296 + l
+    return h * 4294967296 + l
+
+
+def hi32(x: int) -> int:
+    """High 32 bits of the 64-bit pattern x."""
+    return (x >> 32) & 4294967295
+
+
+def lo32(x: int) -> int:
+    """Low 32 bits of the 64-bit pattern x."""
+    return x & 4294967295
+
+
+def u64_text(x: int) -> str:
+    """The unsigned decimal text of the 64-bit pattern x."""
+    h: int = (x >> 32) & 4294967295
+    l: int = x & 4294967295
+    digits: str = ""
+    if h == 0 and l == 0:
+        return "0"
+    while h != 0 or l != 0:
+        qh: int = h // 10
+        r: int = h % 10
+        t: int = r * 4294967296 + l
+        l = t // 10
+        h = qh
+        digits = str(t % 10) + digits
+    return digits
+
+
+def u64_parse(text: str) -> int:
+    """The 64-bit pattern of an unsigned decimal text (0 .. 18446744073709551615)."""
+    h: int = 0
+    l: int = 0
+    for ch in text:
+        d: int = ord(ch) - 48
+        if d < 0 or d > 9:
+            raise ValueError("u64_parse: not a decimal number")
+        # (h:l) * 10 + d
+        t: int = l * 10 + d
+        nl: int = t & 4294967295
+        nh: int = ((h * 10) + (t >> 32)) & 4294967295
+        h = nh
+        l = nl
+    return pack64(h, l)
+
+
+def u64_lt(a: int, b: int) -> bool:
+    """Unsigned a < b for 64-bit patterns."""
+    ah: int = (a >> 32) & 4294967295
+    bh: int = (b >> 32) & 4294967295
+    if ah != bh:
+        return ah < bh
+    return (a & 4294967295) < (b & 4294967295)
+
+
+def u64_add(a: int, b: int) -> int:
+    """Wrapping a + b of 64-bit patterns."""
+    l: int = (a & 4294967295) + (b & 4294967295)
+    h: int = (((a >> 32) & 4294967295) + ((b >> 32) & 4294967295) + (l >> 32)) & 4294967295
+    return pack64(h, l & 4294967295)
+
+
+def u64_sub(a: int, b: int) -> int:
+    """Wrapping a - b of 64-bit patterns."""
+    l: int = (a & 4294967295) - (b & 4294967295)
+    borrow: int = 0
+    if l < 0:
+        l += 4294967296
+        borrow = 1
+    h: int = (((a >> 32) & 4294967295) - ((b >> 32) & 4294967295) - borrow) & 4294967295
+    return pack64(h, l)
+
+
+def u64_mul(a: int, b: int) -> int:
+    """Wrapping a * b of 64-bit patterns."""
+    ah: int = (a >> 32) & 4294967295
+    al: int = a & 4294967295
+    bh: int = (b >> 32) & 4294967295
+    bl: int = b & 4294967295
+    return pack64(mul64_hi(ah, al, bh, bl), mullo32(al, bl))
+
+
+def u64_float(x: int) -> float:
+    """The nearest float to the unsigned 64-bit pattern x."""
+    h: int = (x >> 32) & 4294967295
+    return float(h) * 4294967296.0 + float(x & 4294967295)

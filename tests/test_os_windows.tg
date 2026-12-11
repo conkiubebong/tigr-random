@@ -1,0 +1,98 @@
+﻿import sys
+from rand import *
+from rand_os_windows import *
+
+
+class T:
+    fails: int
+    checks: int
+
+    def __init__(self) -> None:
+        self.fails = 0
+        self.checks = 0
+
+
+t: T = T()
+
+
+def check(what: str, ok: bool) -> None:
+    t.checks += 1
+    if not ok:
+        t.fails += 1
+        print("FAIL", what)
+
+
+def main() -> int:
+    b: list[int] = os_random_bytes(32)
+    check("length 32", len(b) == 32)
+    check("zero bytes", len(os_random_bytes(0)) == 0)
+    big: list[int] = os_random_bytes(100000)
+    check("length 100000", len(big) == 100000)
+    seen: list[int] = [0] * 256
+    total: int = 0
+    for x in big:
+        seen[x] += 1
+        total += x
+    distinct: int = 0
+    for c in seen:
+        if c > 0:
+            distinct += 1
+    check("all byte values occur", distinct == 256)
+    check("mean near 127.5", total > 12600000 and total < 12900000)
+    a1: list[int] = os_random_bytes(16)
+    a2: list[int] = os_random_bytes(16)
+    check("two draws differ", a1 != a2)
+    counts: list[int] = [0] * 6
+    for i in range(60000):
+        counts[os_below(6)] += 1
+    ok6: bool = True
+    for c in counts:
+        if c < 9000 or c > 11000:
+            ok6 = False
+    check("os_below(6) is uniform", ok6)
+    for i in range(1000):
+        v: int = os_below(4611686018427387904 + 12345)
+        if v < 0 or v >= 4611686018427387904 + 12345:
+            check("os_below large bound", False)
+            break
+    ok_range: bool = True
+    for i in range(2000):
+        v2: int = os_range(-5, 5)
+        if v2 < -5 or v2 > 5:
+            ok_range = False
+    check("os_range(-5, 5)", ok_range)
+    full: int = os_range(-9223372036854775807 - 1, 9223372036854775807)
+    check("os_range full int range returns", full == full)
+    check("os_u32 range", os_u32() >= 0 and os_u32() < 4294967296)
+    check("os_u64 differs", os_u64() != os_u64())
+    a: list[int] = []
+    for i in range(50):
+        a.append(i)
+    os_shuffle_ints(a)
+    s: int = 0
+    for x in a:
+        s += x
+    check("shuffle keeps elements", s == 1225 and len(a) == 50)
+    moved: bool = False
+    for i in range(50):
+        if a[i] != i:
+            moved = True
+    check("shuffle moves elements", moved)
+    r: Rng = os_rng()
+    r2: Rng = os_rng()
+    check("os_rng seeds differ", r.next_u64() != r2.next_u64())
+    seeded: bool = random_range_u32(r, 0, 10) < 10
+    check("os_rng works with the rand API", seeded)
+    try:
+        os_below(0)
+        check("os_below(0) raises", False)
+    except ValueError:
+        check("os_below(0) raises", True)
+    print("os checks:", t.checks, "failures:", t.fails)
+    if t.fails > 0:
+        return 1
+    print("tigr-random os tests passed")
+    return 0
+
+
+sys.exit(main())

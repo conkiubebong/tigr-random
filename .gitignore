@@ -3,3 +3,6 @@ planning/
 __tgcache__/
 *.exe
 *.zip
+out/
+tests/golden_src/rust/target/
+*.elf

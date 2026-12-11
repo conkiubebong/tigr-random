@@ -1,0 +1,171 @@
+﻿"""Float results: `rand` `random::<f64>()`, `random_bool(p)`, Go `Float64`, `NormFloat64`, `ExpFloat64`.
+
+Separate from `rand` because the Linux build of Tigr 0.2.4 cannot compile any float operation
+(`fconst`, `itof` are outside its SSA routine coverage). Import this module on Windows; on
+Linux use the integer forms in `rand` (`random_f64_mantissa`, `random_bool_threshold`, ...).
+"""
+
+from rand._u64 import *
+from rand._rng import *
+from rand._dist import *
+from rand._zig import *
+
+
+def random_f64(r: Rng) -> float:
+    """rand `random::<f64>()`: the top 53 bits of a u64 times 2**-53, in [0, 1)."""
+    return float(random_f64_mantissa(r)) / 9007199254740992.0
+
+
+def random_f32(r: Rng) -> float:
+    """rand `random::<f32>()`: the top 24 bits of a u32 times 2**-24 (an exact float32 value), in [0, 1)."""
+    return float(random_f32_mantissa(r)) / 16777216.0
+
+
+def go_float64(r: Rng) -> float:
+    """Go `Rand.Float64`: the LOW 53 bits of a u64 divided by 2**53, in [0, 1)."""
+    return float(go_float64_mantissa(r)) / 9007199254740992.0
+
+
+def go_float32(r: Rng) -> float:
+    """Go `Rand.Float32`: the low 24 bits of `Uint32()` divided by 2**24, in [0, 1)."""
+    return float(go_float32_mantissa(r)) / 16777216.0
+
+
+def bernoulli_threshold(p: float) -> int:
+    """rand `Bernoulli::new(p)`: `(p * 2**64) as u64` as a 64-bit pattern; 1.0 gives the "always" value -1.
+
+    Raises ValueError outside [0, 1].
+    """
+    if p == 1.0:
+        return -1
+    if not (p >= 0.0 and p < 1.0):
+        raise ValueError("p is outside [0, 1]")
+    x: float = p * 18446744073709551616.0
+    h: int = int(x // 4294967296.0)
+    l: int = int(x - float(h) * 4294967296.0)
+    return pack64(h, l)
+
+
+def random_bool(r: Rng, p: float) -> bool:
+    """rand `random_bool(p)`: true with probability p (one u64 draw, none when p == 1.0)."""
+    return random_bool_threshold(r, bernoulli_threshold(p))
+
+
+def random_ratio(r: Rng, numerator: int, denominator: int) -> bool:
+    """rand `random_ratio(n, d)`: true with probability n / d. Raises ValueError when n > d or d == 0."""
+    if denominator <= 0 or numerator > denominator or numerator < 0:
+        raise ValueError("random_ratio: probability is outside [0, 1]")
+    if numerator == denominator:
+        return True
+    return random_bool_threshold(r, bernoulli_threshold(float(numerator) / float(denominator)))
+
+
+# ---------------------------------------------------------------- Go NormFloat64 and ExpFloat64
+
+def f32_round(x: float) -> float:
+    """Round a float64 to the nearest float32 value (kept as a float64), for finite normal x."""
+    c: float = 536870913.0 * x
+    return c - (c - x)
+
+
+def go_log(x: float) -> float:
+    """Go `math.Log` (the portable FreeBSD algorithm) for x > 0."""
+    if x <= 0.0:
+        raise ValueError("go_log: x must be positive")
+    f1: float = x
+    ki: int = 0
+    while f1 >= 1.0:
+        f1 = f1 * 0.5
+        ki += 1
+    while f1 < 0.5:
+        f1 = f1 * 2.0
+        ki -= 1
+    if f1 < 0.7071067811865476:
+        f1 = f1 * 2.0
+        ki -= 1
+    f: float = f1 - 1.0
+    k: float = float(ki)
+    s: float = f / (2.0 + f)
+    s2: float = s * s
+    s4: float = s2 * s2
+    t1: float = s2 * (0.6666666666666735130 + s4 * (0.2857142874366239149 + s4 * (0.1818357216161805012 + s4 * 0.1479819860511658591)))
+    t2: float = s4 * (0.3999999999940941908 + s4 * (0.2222219843214978396 + s4 * 0.1531383769920937332))
+    rr: float = t1 + t2
+    hfsq: float = 0.5 * f * f
+    return k * 0.693147180369123816490 - ((hfsq - (s * (hfsq + rr) + k * 1.90821492927058770002e-10)) - f)
+
+
+def go_exp(x: float) -> float:
+    """Go `math.Exp` (the portable FreeBSD algorithm) for |x| below 700."""
+    if x > -3.725290298461914e-09 and x < 3.725290298461914e-09:
+        return 1.0 + x
+    k: int = 0
+    if x < 0.0:
+        k = int(1.44269504088896338700 * x - 0.5)
+    elif x > 0.0:
+        k = int(1.44269504088896338700 * x + 0.5)
+    hi: float = x - float(k) * 0.693147180369123816490
+    lo: float = float(k) * 1.90821492927058770002e-10
+    rr: float = hi - lo
+    t: float = rr * rr
+    c: float = rr - t * (1.66666666666666657415e-01 + t * (-2.77777777770155933842e-03 + t * (6.61375632143793436117e-05 + t * (-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))))
+    y: float = 1.0 - ((lo - (rr * c) / (2.0 - c)) - hi)
+    n: int = k
+    while n > 0:
+        y = y * 2.0
+        n -= 1
+    while n < 0:
+        y = y * 0.5
+        n += 1
+    return y
+
+
+def go_norm_float64(r: Rng) -> float:
+    """Go `Rand.NormFloat64`: a standard normal value (Marsaglia and Tsang's ziggurat)."""
+    while True:
+        r.gen64()
+        jl: int = r.ol
+        j: int = jl
+        if jl >= 2147483648:
+            j = jl - 4294967296
+        i: int = r.oh & 127
+        x: float = float(j) * WN[i]
+        aj: int = j
+        if aj < 0:
+            aj = -aj
+        if aj < KN[i]:
+            return x
+        if i == 0:
+            while True:
+                x = -go_log(go_float64(r)) * 0.29047645161474317
+                y: float = -go_log(go_float64(r))
+                if y + y >= x * x:
+                    break
+            if j > 0:
+                return 3.442619855899 + x
+            return -3.442619855899 - x
+        t: float = f32_round(go_float64(r))
+        d: float = f32_round(FN[i - 1] - FN[i])
+        lhs: float = f32_round(FN[i] + f32_round(t * d))
+        if lhs < f32_round(go_exp(-0.5 * x * x)):
+            return x
+    return 0.0
+
+
+def go_exp_float64(r: Rng) -> float:
+    """Go `Rand.ExpFloat64`: an exponential value with rate 1 (ziggurat)."""
+    while True:
+        r.gen64()
+        j: int = r.ol
+        i: int = r.oh & 255
+        x: float = float(j) * WE[i]
+        if j < KE[i]:
+            return x
+        if i == 0:
+            return 7.69711747013104972 - go_log(go_float64(r))
+        t: float = f32_round(go_float64(r))
+        d: float = f32_round(FE[i - 1] - FE[i])
+        lhs: float = f32_round(FE[i] + f32_round(t * d))
+        if lhs < f32_round(go_exp(-x)):
+            return x
+    return 0.0
