@@ -6,9 +6,7 @@
 
                  },
     "imports":  [
-                    "rand",
-                    "rand_os_windows",
-                    "rand_os_linux"
+                    "rand"
                 ],
     "verified_targets":  [
                              "windows-x64",
