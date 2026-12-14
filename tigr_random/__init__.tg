@@ -1,0 +1,5 @@
+"""tigr-random: the portable API of `rand` under the module's own name (not `floats` or the OS adapters)."""
+
+from rand._u64 import *
+from rand._rng import *
+from rand._dist import *

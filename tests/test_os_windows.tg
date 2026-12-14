@@ -1,6 +1,6 @@
-﻿import sys
+import sys
 from rand import *
-from rand_os_windows import *
+from rand.rand_os_windows import *
 
 
 class T:
