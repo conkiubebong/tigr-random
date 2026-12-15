@@ -1,11 +1,11 @@
-﻿# tigr-random
+﻿# tigr_random
 
 Random numbers for Tigr: secure bytes from the operating system, and seeded PCG, xoshiro and ChaCha generators that produce the same output as Rust `rand` and Go `math/rand/v2`, with unbiased ranges and shuffles. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```
-daomai install tigr-random
+daomai install tigr_random
 ```
 
 ## Quick start

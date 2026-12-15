@@ -1,4 +1,4 @@
-﻿# Runs every test of tigr-random from a clean checkout.
+﻿# Runs every test of tigr_random from a clean checkout.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai path] [-Linux]
 # Windows: integer golden vectors, float golden vectors, OS random smoke test.
 # -Linux: cross-builds for linux-x64 and runs the integer golden vectors and the OS test in WSL Debian

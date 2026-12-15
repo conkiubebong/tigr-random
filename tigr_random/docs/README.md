@@ -1,4 +1,4 @@
-# tigr-random documentation
+# tigr_random documentation
 
 - [Quick start](quick-start.md): install, choose an import, first draws.
 - [Generators](generators.md): which algorithm, seeding, raw output, jumps and stream positions.

@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-random` exposes `import tigr_random`, `import rand` (package), `import rand.floats`, `import rand.rand_os_windows` and `import rand.rand_os_linux`. See [docs/README.md](docs/README.md) for the pages by task.
+Distribution `tigr_random` exposes `import tigr_random`, `import rand` (package), `import rand.floats`, `import rand.rand_os_windows` and `import rand.rand_os_linux`. See [docs/README.md](docs/README.md) for the pages by task.
 
 | Capability | Public API | Source | Targets |
 | --- | --- | --- | --- |

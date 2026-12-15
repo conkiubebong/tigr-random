@@ -1,7 +1,7 @@
 # Quick start
 
 ```
-daomai install tigr-random
+daomai install tigr_random
 ```
 
 ## Choose an import
