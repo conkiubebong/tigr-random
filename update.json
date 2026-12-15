@@ -1,6 +1,10 @@
 {
   "name": "tigr_random",
   "description": "Random numbers for Tigr: OS CSPRNG, PCG, xoshiro and ChaCha generators matching Go math/rand/v2 and Rust rand, unbiased ranges and shuffles.",
+  "summary": "Random numbers: OS CSPRNG bytes plus seeded PCG, xoshiro and ChaCha generators matching Go math/rand/v2 and Rust rand, with unbiased ranges and shuffles.",
+  "domain": "crypto",
+  "use_when": "Use it for secure random bytes or reproducible seeded random streams, ranges and shuffles.",
+  "keywords": ["random", "rng", "csprng", "pcg", "xoshiro", "chacha", "shuffle", "rand", "seed"],
   "latest": "v0.1.0",
   "versions": {
     "v0.2.0": {
