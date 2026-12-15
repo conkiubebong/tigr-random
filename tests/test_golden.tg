@@ -1,4 +1,4 @@
-﻿"""Golden-vector tests: every value of tests/golden_rust.txt and tests/golden_go.txt.
+"""Golden-vector tests: every value of tests/golden_rust.txt and tests/golden_go.txt.
 
 The fixtures come from the real Rust crates (rand 0.10.5, rand_pcg 0.10.3, rand_xoshiro 0.8.2,
 rand_chacha 0.10.0, rand_core 0.10.1) and from Go 1.27.4 math/rand/v2; see tests/golden_src.
@@ -553,7 +553,7 @@ def main() -> int:
     print("rust checks:", rust_checks, "go checks:", st.checks - rust_checks, "skipped:", st.skipped, "failures:", st.failures)
     if st.failures > 0:
         return 1
-    print("tigr-random golden tests passed")
+    print("tigr_random golden tests passed")
     return 0
 
 

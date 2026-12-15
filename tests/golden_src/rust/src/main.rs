@@ -1,4 +1,4 @@
-﻿// Generates tests/golden_rust.txt for tigr-random. Run: cargo run --release > ../../golden_rust.txt
+﻿// Generates tests/golden_rust.txt for tigr_random. Run: cargo run --release > ../../golden_rust.txt
 // Crates (pinned in Cargo.toml): rand 0.10.5, rand_core 0.10.1, rand_chacha 0.10.0, rand_pcg 0.10.3, rand_xoshiro 0.8.2.
 use rand::distr::{Distribution, Uniform};
 use rand::rngs::{SmallRng, StdRng};

@@ -91,7 +91,7 @@ def main() -> int:
     print("os checks:", t.checks, "failures:", t.fails)
     if t.fails > 0:
         return 1
-    print("tigr-random os tests passed")
+    print("tigr_random os tests passed")
     return 0
 
 

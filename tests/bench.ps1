@@ -1,7 +1,7 @@
-﻿# Times tests/bench_work.tg per generator and algorithm on Windows (release build).
+# Times tests/bench_work.tg per generator and algorithm on Windows (release build).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\bench.ps1 [-Daomai path] [-Linux]
 # With -Linux the program is cross-built for linux-x64 and run in WSL Debian (bash `date` timing).
-param([string]$Daomai = 'e:\github\Tigr\work\release\v0.2.4\payload\daomai.exe', [switch]$Linux)
+param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [switch]$Linux)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root

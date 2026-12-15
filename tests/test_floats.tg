@@ -1,4 +1,4 @@
-﻿"""Float golden tests (Windows only: the Linux build of Tigr 0.2.4 has no float support).
+"""Float golden tests (Windows only: the Linux build of Tigr 0.2.4 has no float support).
 
 Checks `rand.floats` against the golden floats of rand 0.10.5 (`random::<f64>`, `random::<f32>`)
 and Go 1.27.4 (`Float64`, `Float32`, `NormFloat64`, `ExpFloat64`), comparing the exact bit pattern.
@@ -164,7 +164,7 @@ def main() -> int:
     print("float checks:", st.checks, "failures:", st.failures)
     if st.failures > 0:
         return 1
-    print("tigr-random float tests passed")
+    print("tigr_random float tests passed")
     return 0
 
 

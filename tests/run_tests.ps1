@@ -1,9 +1,9 @@
-﻿# Runs every test of tigr_random from a clean checkout.
+# Runs every test of tigr_random from a clean checkout.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai path] [-Linux]
 # Windows: integer golden vectors, float golden vectors, OS random smoke test.
 # -Linux: cross-builds for linux-x64 and runs the integer golden vectors and the OS test in WSL Debian
 # (the Linux build of Tigr 0.2.4 has no float support, so the float test is Windows only).
-param([string]$Daomai = 'e:\github\Tigr\work\release\v0.2.4\payload\daomai.exe', [switch]$Linux, [string]$Distro = 'Debian')
+param([string]$Daomai = $(if ($env:DAOMAI) { $env:DAOMAI } else { 'daomai' }), [switch]$Linux, [string]$Distro = 'Debian')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root

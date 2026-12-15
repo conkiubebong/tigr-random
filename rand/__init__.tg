@@ -1,4 +1,4 @@
-﻿"""tigr-random: Rust and Go compatible pseudo-random generators, unbiased ranges and shuffles."""
+﻿"""tigr_random: Rust and Go compatible pseudo-random generators, unbiased ranges and shuffles."""
 
 from rand._u64 import *
 from rand._rng import *

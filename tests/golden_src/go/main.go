@@ -1,4 +1,4 @@
-﻿// Generates tests/golden_go.txt for tigr-random from Go's standard math/rand/v2 (go1.27.4).
+// Generates tests/golden_go.txt for tigr_random from Go's standard math/rand/v2 (go1.27.4).
 // Run: go run . > ../../golden_go.txt
 package main
 
