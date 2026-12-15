@@ -1,14 +1,20 @@
 {
   "name": "tigr_random",
   "description": "Random numbers for Tigr: OS CSPRNG, PCG, xoshiro and ChaCha generators matching Go math/rand/v2 and Rust rand, unbiased ranges and shuffles.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.2.0",
+  "versions": {
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_random/releases/download/v0.2.0/tigr_random-v0.2.0.zip",
+      "sha256": "3db7c195a61ed8669e6699cc79b9b77be7fa5bd118a75efb947c87ed46fcc658",
+      "date": "2026-12-15",
+      "dependencies": {}
+    }
+  },
   "imports": [
     "tigr_random",
     "rand"
   ],
   "verified_targets": [
-    "windows-x64",
-    "linux-x64"
+    "windows-x64"
   ]
 }
